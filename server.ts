@@ -25,6 +25,7 @@ import {
   UserDoc,
   OrderDoc,
   StoreDoc,
+  storeImagesRepo,
   sanitizeProductForCustomer
 } from './src/server/firestoreDb.ts';
 import {
@@ -33,24 +34,27 @@ import {
   generateToken,
   logAudit,
   generatePickupCode,
+  extractAuthToken,
+  verifyTokenUserId,
   AuthenticatedRequest
 } from './src/server/auth.ts';
 import {
   calculateRoadDistanceKm,
   calculateHaversineKm,
-  isValidCoordinate,
-  normalizeDeliverySlabs
+  isValidCoordinate
 } from './src/server/deliveryDistance.ts';
 import {
-  searchOsmLocations,
-  reverseGeocodeOsm
+  searchOsmLocationsDetailed,
+  reverseGeocodeOsm,
+  LocationServiceUnavailableError
 } from './src/server/osmGeocoding.ts';
 import {
   normalizeProductType,
   validateAdminPriceSlabs,
   resolveProductQuantityPricing
 } from './src/shared/quantityPricing.ts';
-import { collection, getDocs } from 'firebase/firestore';
+import { matchesStoreSearch } from './src/shared/productSearch.ts';
+import { collection, getDocs, query, where } from 'firebase/firestore';
 
 dotenv.config();
 
@@ -99,7 +103,10 @@ function setAuthCookie(req: Request, res: Response, token: string): void {
 }
 
 function clearAuthCookie(req: Request, res: Response): void {
-  res.clearCookie('token', getAuthCookieOptions(req, false));
+  const opts = getAuthCookieOptions(req, false);
+  res.clearCookie('token', opts);
+  res.clearCookie('fmp_supermart_token', opts);
+  res.clearCookie('fmp_token', opts);
 }
 
 function getClientIp(req: Request): string {
@@ -219,13 +226,28 @@ const publicDirPath =
     path.resolve(process.cwd(), 'public'),
     path.resolve(__dirname, '..', 'public')
   ].find(p => fs.existsSync(p)) || path.resolve(__dirname, 'public');
+const distDirPath =
+  [
+    __dirname,
+    path.resolve(__dirname, 'dist'),
+    path.resolve(process.cwd(), 'dist')
+  ].find(p => fs.existsSync(path.resolve(p, 'index.html'))) || path.resolve(process.cwd(), 'dist');
+
 app.get(['/manifest.json', '/manifest.webmanifest'], (req, res) => {
   res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+  const distWebManifest = path.resolve(distDirPath, 'manifest.webmanifest');
+  if (IS_PRODUCTION && req.path === '/manifest.webmanifest' && fs.existsSync(distWebManifest)) {
+    return res.sendFile(distWebManifest);
+  }
   res.sendFile(path.resolve(publicDirPath, 'manifest.json'));
 });
 app.get('/sw.js', (req, res) => {
   res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
   res.setHeader('Service-Worker-Allowed', '/');
+  const distSw = path.resolve(distDirPath, 'sw.js');
+  if (IS_PRODUCTION && fs.existsSync(distSw)) {
+    return res.sendFile(distSw);
+  }
   res.sendFile(path.resolve(publicDirPath, 'sw.js'));
 });
 
@@ -375,8 +397,25 @@ function normalizePhone(rawPhone: any): string {
   return cleaned;
 }
 
+function isDisallowedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if ([a, b, c, d].some(n => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (
+    a === 127 ||
+    a === 10 ||
+    a === 0 ||
+    (a === 169 && b === 254) ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    (a === 100 && b >= 64 && b <= 127) ||
+    a >= 224
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function isDisallowedImageHost(rawHost: string): boolean {
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
   if (!host) return true;
   if (
     host === 'localhost' ||
@@ -386,27 +425,31 @@ function isDisallowedImageHost(rawHost: string): boolean {
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
     host.endsWith('.localhost') ||
-    /^\d+$/.test(host)
+    /^\d+$/.test(host) ||
+    /^0x[0-9a-f]+$/i.test(host)
   ) {
     return true;
   }
-  if (/^fc[0-9a-f]{2}:|^fd[0-9a-f]{2}:|^fe80:/i.test(host)) {
+  // IPv6 unique local, link-local, multicast, or unspecified
+  if (/^(fc[0-9a-f]{2}|fd[0-9a-f]{2}|fe[89ab][0-9a-f]|ff[0-9a-f]{2}|0{1,4}:0{1,4}:0{1,4}:0{1,4}:0{1,4}:0{1,4}):/i.test(host)) {
     return true;
+  }
+  // IPv4-mapped IPv6 (both ::ffff:127.0.0.1 and WHATWG-normalized ::ffff:7f00:1 forms)
+  const v6MappedDotted = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/i.exec(host);
+  if (v6MappedDotted) {
+    const [, a, b, c, d] = v6MappedDotted.map(Number);
+    return isDisallowedIpv4Octets(a, b, c, d);
+  }
+  const v6MappedHex = /^(?:::ffff:|(?:0{1,4}:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(host);
+  if (v6MappedHex) {
+    const hi = parseInt(v6MappedHex[1], 16);
+    const lo = parseInt(v6MappedHex[2], 16);
+    return isDisallowedIpv4Octets((hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff);
   }
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4Match) {
-    const [, a, b] = ipv4Match.map(Number);
-    if (
-      a === 127 ||
-      a === 10 ||
-      a === 0 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    ) {
-      return true;
-    }
+    const [, a, b, c, d] = ipv4Match.map(Number);
+    return isDisallowedIpv4Octets(a, b, c, d);
   }
   return false;
 }
@@ -442,17 +485,132 @@ function sanitizeImageValue(val: unknown): string | null {
 function sanitizeStorePhotos(rawPhotos: unknown): string[] {
   if (!Array.isArray(rawPhotos)) return [];
   const out: string[] = [];
-  for (const item of rawPhotos.slice(0, 4)) {
+  const seen = new Set<string>();
+  for (const item of rawPhotos) {
+    if (out.length >= 4) break;
     const clean = sanitizeImageValue(item);
-    if (clean) out.push(clean);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
   }
   return out;
+}
+
+function assertTotalStoreMediaSize(
+  logoUrl: string | null | undefined,
+  bannerUrl: string | null | undefined,
+  photos: string[]
+): void {
+  const totalBytes =
+    (logoUrl ? logoUrl.length : 0) +
+    (bannerUrl ? bannerUrl.length : 0) +
+    photos.reduce((sum, p) => sum + (p ? p.length : 0), 0);
+  if (totalBytes > 850_000) {
+    throw new Error(
+      'Combined store photos, logo, and banner exceed the 850 KB profile limit. Please upload smaller images or fewer photos.'
+    );
+  }
+}
+
+function parseTimeMinutes(raw: string): number | null {
+  const clean = raw.trim().toUpperCase();
+  const m12 = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/.exec(clean);
+  if (m12) {
+    let h = Number(m12[1]);
+    const mins = Number(m12[2]);
+    if (h < 1 || h > 12 || mins < 0 || mins > 59) return null;
+    if (m12[3] === 'AM') {
+      if (h === 12) h = 0;
+    } else if (h !== 12) {
+      h += 12;
+    }
+    return h * 60 + mins;
+  }
+  const m24 = /^(\d{1,2}):(\d{2})$/.exec(clean);
+  if (m24) {
+    const h = Number(m24[1]);
+    const mins = Number(m24[2]);
+    if (h < 0 || h > 23 || mins < 0 || mins > 59) return null;
+    return h * 60 + mins;
+  }
+  return null;
+}
+
+function evaluateStoreOperatingHours(store: StoreDoc): {
+  schedule_is_open: boolean;
+  schedule_note: string | null;
+} {
+  if (store.is_open === false) {
+    return { schedule_is_open: false, schedule_note: 'Closed by store owner' };
+  }
+
+  let dayShort = '';
+  let nowMinutes = -1;
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false
+    }).formatToParts(new Date());
+    const wd = parts.find(p => p.type === 'weekday')?.value || '';
+    const hr = Number(parts.find(p => p.type === 'hour')?.value);
+    const mn = Number(parts.find(p => p.type === 'minute')?.value);
+    dayShort = wd.slice(0, 3);
+    if (Number.isFinite(hr) && Number.isFinite(mn)) {
+      nowMinutes = (hr % 24) * 60 + mn;
+    }
+  } catch {
+    return { schedule_is_open: true, schedule_note: null };
+  }
+
+  const closedDays = Array.isArray(store.weekly_closed_days) ? store.weekly_closed_days : [];
+  if (dayShort && closedDays.some(d => d.toLowerCase().startsWith(dayShort.toLowerCase()))) {
+    return { schedule_is_open: false, schedule_note: `Weekly holiday (${dayShort})` };
+  }
+
+  let openMin: number | null = store.opening_time ? parseTimeMinutes(store.opening_time) : null;
+  let closeMin: number | null = store.closing_time ? parseTimeMinutes(store.closing_time) : null;
+
+  if ((openMin === null || closeMin === null) && store.opening_hours) {
+    const rangeMatch = /(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)\s*[-–to]+\s*(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)/i.exec(store.opening_hours);
+    if (rangeMatch) {
+      openMin = parseTimeMinutes(rangeMatch[1]);
+      closeMin = parseTimeMinutes(rangeMatch[2]);
+    }
+  }
+
+  if (openMin !== null && closeMin !== null && nowMinutes >= 0) {
+    const isWithin =
+      closeMin >= openMin
+        ? nowMinutes >= openMin && nowMinutes <= closeMin
+        : nowMinutes >= openMin || nowMinutes <= closeMin;
+    if (!isWithin) {
+      return {
+        schedule_is_open: false,
+        schedule_note: `Outside hours (${store.opening_hours})`
+      };
+    }
+  }
+
+  return { schedule_is_open: true, schedule_note: null };
 }
 
 function sanitizePublicStore(
   store: StoreDoc,
   extra?: { distance_km?: number | null; product_count?: number; available_product_names?: string[] }
 ) {
+  const { schedule_is_open, schedule_note } = evaluateStoreOperatingHours(store);
+  const supportsDelivery = store.service_type === 'delivery' || store.service_type === 'both';
+  const supportsPickup = store.service_type === 'pickup' || store.service_type === 'both';
+  const radius = Math.max(0.5, Number(store.delivery_radius_km) || 5);
+  const dist = extra?.distance_km;
+  const hasDist = typeof dist === 'number' && Number.isFinite(dist);
+  const withinDeliveryRadius = hasDist ? dist <= radius : null;
+  const deliveryAvailable = hasDist ? supportsDelivery && Boolean(withinDeliveryRadius) : supportsDelivery;
+
   return {
     id: store.id,
     name: store.name,
@@ -460,6 +618,8 @@ function sanitizePublicStore(
     email: store.email || null,
     address: store.address,
     landmark: store.landmark || null,
+    locality: store.locality || null,
+    village: store.village || null,
     city: store.city || '',
     district: store.district || null,
     state: store.state || null,
@@ -474,13 +634,18 @@ function sanitizePublicStore(
     closing_time: store.closing_time || null,
     weekly_closed_days: Array.isArray(store.weekly_closed_days) ? store.weekly_closed_days : [],
     service_type: store.service_type,
-    delivery_radius_km: store.delivery_radius_km,
+    delivery_radius_km: radius,
     delivery_fee: store.delivery_fee,
     min_order_amount: store.min_order_amount,
     delivery_info: store.delivery_info || null,
     approval_status: store.approval_status,
     is_active: store.is_active,
     is_open: store.is_open,
+    schedule_is_open,
+    schedule_note,
+    within_delivery_radius: withinDeliveryRadius,
+    delivery_available: deliveryAvailable,
+    pickup_available: supportsPickup,
     created_at: store.created_at,
     ...(extra || {})
   };
@@ -618,9 +783,14 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
       return res.status(401).json({ error: 'No account found with this mobile number.' });
     }
 
-    // A phone number can belong to an admin or delivery rider (e.g. 9699925206)
+    const eligibleUsers = matchedUsers.filter(u => u.role !== 'rider');
+    if (eligibleUsers.length === 0) {
+      return res.status(403).json({ error: 'Platform delivery rider accounts have been retired.' });
+    }
+
+    // Check password across eligible active marketplace roles (customer, store_owner, admin)
     let matchedUser: UserDoc | null = null;
-    for (const u of matchedUsers) {
+    for (const u of eligibleUsers) {
       const isMatch = await bcrypt.compare(cleanPassword, u.password_hash);
       if (isMatch) {
         matchedUser = u;
@@ -630,6 +800,10 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
 
     if (!matchedUser) {
       return res.status(401).json({ error: 'Incorrect password. Please try again.' });
+    }
+
+    if (!['customer', 'store_owner', 'admin'].includes(matchedUser.role)) {
+      return res.status(403).json({ error: 'Unsupported account role.' });
     }
 
     if (matchedUser.is_active === false) {
@@ -651,7 +825,7 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
       pincode: matchedUser.pincode || ''
     };
 
-    const token = generateToken(userPayload as any);
+    const token = generateToken({ ...matchedUser, ...userPayload } as any);
     await logAudit(matchedUser.id, matchedUser.role, 'USER_LOGIN', 'users', matchedUser.id, `User ${matchedUser.name} logged in as ${matchedUser.role}`);
 
     setAuthCookie(req, res, token);
@@ -666,7 +840,22 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
   }
 });
 
-app.post('/api/auth/logout', (req: Request, res: Response) => {
+app.post('/api/auth/logout', async (req: Request, res: Response) => {
+  try {
+    const token = extractAuthToken(req);
+    if (token) {
+      const userId = verifyTokenUserId(token);
+      if (userId) {
+        const user = await usersRepo.findById(userId);
+        if (user) {
+          const nextVersion = (typeof user.token_version === 'number' ? user.token_version : 0) + 1;
+          await usersRepo.update(userId, { token_version: nextVersion });
+        }
+      }
+    }
+  } catch {
+    // Always clear cookies cleanly even if user lookup fails
+  }
   clearAuthCookie(req, res);
   res.json({ message: 'Logged out successfully.' });
 });
@@ -685,11 +874,12 @@ app.post('/api/auth/forgot-password-request', forgotPasswordLimiter, async (req:
     }
 
     const matchedUsers = await usersRepo.findByPhone(cleanPhone);
-    if (matchedUsers.length === 0) {
+    const eligibleUsers = matchedUsers.filter(u => u.role !== 'rider');
+    if (eligibleUsers.length === 0) {
       return res.status(404).json({ error: 'No account found with this mobile number. Please check the number or register as a new customer.' });
     }
 
-    const matched = matchedUsers[0];
+    const matched = eligibleUsers.find(u => u.is_active !== false) || eligibleUsers[0];
     await passwordResetsRepo.create(cleanPhone, matched.name, matched.role, notes);
 
     await logAudit(
@@ -741,9 +931,17 @@ app.post('/api/admin/reset-user-password', requireAuth, requireRole(['admin']), 
       return res.status(404).json({ error: 'User not found.' });
     }
 
+    const targetUsers = users.filter(u => u.role !== 'admin' && u.role !== 'rider');
+    if (targetUsers.length === 0) {
+      return res.status(403).json({
+        error: 'Forbidden: Admin passwords cannot be reset through the support password-reset endpoint.'
+      });
+    }
+
     const nowIso = new Date().toISOString();
-    for (const u of users) {
-      await usersRepo.update(u.id, { password_hash: newHash, password_changed_at: nowIso });
+    for (const u of targetUsers) {
+      const nextVersion = (typeof u.token_version === 'number' ? u.token_version : 0) + 1;
+      await usersRepo.update(u.id, { password_hash: newHash, password_changed_at: nowIso, token_version: nextVersion });
     }
 
     await passwordResetsRepo.resolve(cleanPhone, request_id ? parseInt(request_id, 10) : undefined);
@@ -753,11 +951,11 @@ app.post('/api/admin/reset-user-password', requireAuth, requireRole(['admin']), 
       'admin',
       'USER_PASSWORD_RESET',
       'users',
-      users[0].id,
-      `Admin reset password for user ${users[0].name} (${cleanPhone})`
+      targetUsers[0].id,
+      `Admin reset password for user ${targetUsers[0].name} (${cleanPhone})`
     );
 
-    res.json({ message: `Password reset successfully for ${users[0].name}.` });
+    res.json({ message: `Password reset successfully for ${targetUsers[0].name}.` });
   } catch (err: any) {
     res.status(500).json({ error: safeServerError(err) });
   }
@@ -997,96 +1195,6 @@ app.put('/api/admin/settings/platform', requireAuth, requireRole(['admin']), asy
   }
 });
 
-app.put('/api/admin/settings/delivery', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const {
-      default_delivery_fee,
-      handling_fee,
-      min_order_amount,
-      delivery_areas,
-      warehouse_lat,
-      warehouse_lng,
-      warehouse_address,
-      delivery_pricing_mode,
-      per_km_rate,
-      free_delivery_up_to_km,
-      max_delivery_distance_km,
-      delivery_slabs
-    } = req.body;
-
-    const current = await settingsRepo.getDeliverySettings();
-
-    const wLat = warehouse_lat !== undefined ? Number(warehouse_lat) : current.warehouse_lat;
-    const wLng = warehouse_lng !== undefined ? Number(warehouse_lng) : current.warehouse_lng;
-    if (!isValidCoordinate(wLat, wLng)) {
-      return res.status(400).json({ error: 'Please provide valid central warehouse latitude and longitude coordinates.' });
-    }
-
-    const defFee = default_delivery_fee !== undefined ? Math.max(0, Number(default_delivery_fee)) : current.default_delivery_fee;
-    const handFee = handling_fee !== undefined ? Math.max(0, Number(handling_fee)) : current.handling_fee;
-    const minOrder = min_order_amount !== undefined ? Math.max(0, Number(min_order_amount)) : current.min_order_amount;
-    const areasStr = delivery_areas !== undefined
-      ? (typeof delivery_areas === 'object' ? JSON.stringify(delivery_areas) : String(delivery_areas))
-      : current.delivery_areas;
-
-    const pricingMode: 'slabs' | 'per_km' =
-      delivery_pricing_mode === 'per_km'
-        ? 'per_km'
-        : delivery_pricing_mode === 'slabs'
-        ? 'slabs'
-        : current.delivery_pricing_mode;
-
-    const perKmRate = per_km_rate !== undefined ? Math.max(0, Number(per_km_rate)) : current.per_km_rate;
-    const freeUpToKm = free_delivery_up_to_km !== undefined ? Math.max(0, Number(free_delivery_up_to_km)) : current.free_delivery_up_to_km;
-    const maxDistKm = max_delivery_distance_km !== undefined ? Number(max_delivery_distance_km) : current.max_delivery_distance_km;
-    if (!Number.isFinite(maxDistKm) || maxDistKm <= 0) {
-      return res.status(400).json({ error: 'Maximum delivery distance must be greater than 0 km.' });
-    }
-
-    let slabs = current.delivery_slabs;
-    if (Array.isArray(delivery_slabs)) {
-      for (const s of delivery_slabs) {
-        const minK = Number(s.min_km);
-        const maxK = Number(s.max_km);
-        const chg = Number(s.charge);
-        if (!Number.isFinite(minK) || minK < 0 || !Number.isFinite(maxK) || maxK <= minK) {
-          return res.status(400).json({ error: 'Each delivery slab must have valid distances where max km > min km.' });
-        }
-        if (!Number.isFinite(chg) || chg < 0) {
-          return res.status(400).json({ error: 'Delivery slab charge cannot be negative.' });
-        }
-      }
-      slabs = normalizeDeliverySlabs(delivery_slabs);
-    }
-
-    const updated = await settingsRepo.updateDeliverySettings({
-      default_delivery_fee: defFee,
-      handling_fee: handFee,
-      min_order_amount: minOrder,
-      delivery_areas: areasStr,
-      warehouse_lat: wLat,
-      warehouse_lng: wLng,
-      warehouse_address: warehouse_address !== undefined ? String(warehouse_address).trim() : current.warehouse_address,
-      delivery_pricing_mode: pricingMode,
-      per_km_rate: perKmRate,
-      free_delivery_up_to_km: freeUpToKm,
-      max_delivery_distance_km: maxDistKm,
-      delivery_slabs: slabs
-    });
-
-    await logAudit(
-      req.user!.id,
-      'admin',
-      'DELIVERY_SETTINGS_UPDATED',
-      'delivery_settings',
-      1,
-      `Updated warehouse (${wLat.toFixed(4)}, ${wLng.toFixed(4)}), mode=${pricingMode}, max=${maxDistKm}km, handling=₹${handFee}`
-    );
-    res.json({ message: 'Delivery & distance settings updated successfully.', settings: updated });
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
 
 app.post('/api/delivery/calculate-fee', (req: Request, res: Response) => {
   return res.status(410).json({
@@ -1107,10 +1215,11 @@ app.get('/api/locations/search', locationLookupLimiter, async (req: Request, res
     const refLat = isValidCoordinate(qLat, qLng) ? qLat : undefined;
     const refLng = isValidCoordinate(qLat, qLng) ? qLng : undefined;
 
-    const results = await searchOsmLocations(q, refLat, refLng);
+    const results = await searchOsmLocationsDetailed(q, refLat, refLng);
     res.json({ query: q, results });
   } catch (err: any) {
-    res.status(502).json({ error: err?.message || 'Unable to search OpenStreetMap areas right now.' });
+    const status = err instanceof LocationServiceUnavailableError ? 503 : 502;
+    res.status(status).json({ error: err?.message || 'Unable to search OpenStreetMap areas right now.' });
   }
 });
 
@@ -1306,10 +1415,27 @@ app.post('/api/pricing/calculate-cart', async (req: Request, res: Response) => {
     let storeMixedErrorAdded = false;
     const checkedStores = new Map<number, StoreDoc | null>();
 
+    // Aggregate duplicate product_id entries so stock & max_order_qty cannot be bypassed via split lines
+    const aggregatedItems: Array<{ product_id: number; quantity: number }> = [];
+    const aggMap = new Map<number, number>();
     for (const it of items) {
+      const pid = Number(it?.product_id);
+      const qty = Number(it?.quantity);
+      if (!Number.isFinite(pid) || pid <= 0) {
+        aggregatedItems.push({ product_id: pid || 0, quantity: Number.isFinite(qty) ? qty : 0 });
+        continue;
+      }
+      const cleanQty = Number.isFinite(qty) ? Math.round(qty * 100) / 100 : 0;
+      aggMap.set(pid, Math.round(((aggMap.get(pid) || 0) + cleanQty) * 100) / 100);
+    }
+    for (const [product_id, quantity] of aggMap.entries()) {
+      aggregatedItems.push({ product_id, quantity });
+    }
+
+    for (const it of aggregatedItems) {
       const productId = Number(it?.product_id);
       const quantity = Number(it?.quantity);
-      const product = Number.isFinite(productId) ? await productsRepo.findById(productId) : null;
+      const product = Number.isFinite(productId) && productId > 0 ? await productsRepo.findById(productId) : null;
 
       if (!product || product.is_deleted || product.is_active === false) {
         const msg = product
@@ -1500,14 +1626,20 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       .sort()
       .join('|');
     const recentOrders = await ordersRepo.list({ customer_id: req.user!.id });
-    const itemsMapForDup = recentOrders.length > 0 ? await ordersRepo.listItemsMap() : new Map();
     const now = Date.now();
-    const isDuplicate = recentOrders.some(o => {
+    const candidateOrders = recentOrders.filter(o => {
       const orderAgeMs = now - new Date(o.created_at).getTime();
-      if (orderAgeMs < 0 || orderAgeMs >= 5000) return false;
-      if (o.delivery_address !== address || (o.store_id ?? null) !== storeId || (o.fulfillment_type || 'delivery') !== fulfillment) {
-        return false;
-      }
+      return (
+        orderAgeMs >= 0 &&
+        orderAgeMs < 5000 &&
+        o.delivery_address === address &&
+        (o.store_id ?? null) === storeId &&
+        (o.fulfillment_type || 'delivery') === fulfillment
+      );
+    });
+    const itemsMapForDup =
+      candidateOrders.length > 0 ? await ordersRepo.listItemsForOrders(candidateOrders.map(o => o.id)) : new Map();
+    const isDuplicate = candidateOrders.some(o => {
       const existingSig = (itemsMapForDup.get(o.id) || [])
         .map((it: any) => `${Number(it.product_id)}:${Number(it.quantity)}`)
         .sort()
@@ -1593,12 +1725,14 @@ app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res: Respo
     } else if (req.user!.role === 'store_owner') {
       const myStore = await storesRepo.findByOwnerId(req.user!.id);
       orders = myStore ? await ordersRepo.list({ store_id: myStore.id }) : [];
-    } else {
+    } else if (req.user!.role === 'admin') {
       orders = await ordersRepo.list();
+    } else {
+      return res.status(403).json({ error: 'Access denied.' });
     }
 
     const [itemsMap, storesList] = await Promise.all([
-      orders.length > 0 ? ordersRepo.listItemsMap() : Promise.resolve(new Map()),
+      orders.length > 0 ? ordersRepo.listItemsForOrders(orders.map(o => o.id)) : Promise.resolve(new Map()),
       orders.some(o => o.store_id) ? storesRepo.listAll() : Promise.resolve([])
     ]);
     const storeMap = new Map(storesList.map(s => [s.id, s]));
@@ -1647,6 +1781,8 @@ app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res: R
       if (!myStore || order.store_id !== myStore.id) {
         return res.status(403).json({ error: 'Access denied.' });
       }
+    } else if (req.user!.role !== 'customer' && req.user!.role !== 'admin') {
+      return res.status(403).json({ error: 'Access denied.' });
     }
 
     const st = order.store_id ? await storesRepo.findById(order.store_id) : null;
@@ -1689,6 +1825,8 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthenticatedRequest
       if (!myStore || order.store_id !== myStore.id) {
         return res.status(403).json({ error: 'You cannot cancel an order belonging to another store.' });
       }
+    } else if (req.user!.role !== 'customer' && req.user!.role !== 'admin') {
+      return res.status(403).json({ error: 'Access denied.' });
     }
 
     const adminUsers = await usersRepo.listAdmins();
@@ -1981,10 +2119,10 @@ app.post('/api/products/:productId/reviews', requireAuth, async (req: Authentica
     let verifiedOrderId: number | null = null;
 
     if (deliveredOrders.length > 0) {
-      const itemsSnap = await getDocs(collection(firestoreDb, 'order_items'));
-      const allItems = itemsSnap.docs.map(d => d.data());
+      const itemsSnap = await getDocs(query(collection(firestoreDb, 'order_items'), where('product_id', '==', productId)));
+      const productItems = itemsSnap.docs.map(d => d.data());
       const deliveredIds = new Set(deliveredOrders.map(o => o.id));
-      const match = allItems.find(i => deliveredIds.has(i.order_id) && i.product_id === productId);
+      const match = productItems.find(i => deliveredIds.has(i.order_id));
       if (match) {
         isVerifiedPurchase = true;
         verifiedOrderId = match.order_id;
@@ -2071,6 +2209,8 @@ app.post('/api/stores/register', storeRegisterLimiter, async (req: Request, res:
       description,
       address,
       landmark,
+      locality,
+      village,
       city,
       district,
       state,
@@ -2088,6 +2228,8 @@ app.post('/api/stores/register', storeRegisterLimiter, async (req: Request, res:
     const cleanPhone = normalizePhone(phone);
     const cleanPassword = typeof password === 'string' ? password.trim() : '';
     const cleanEmail = email ? String(email).trim() : '';
+    const cleanLocality = locality ? String(locality).trim() : '';
+    const cleanVillage = village ? String(village).trim() : '';
     const cleanCity = city ? String(city).trim() : '';
     const cleanDistrict = district ? String(district).trim() : '';
     const cleanState = state ? String(state).trim() : '';
@@ -2130,6 +2272,7 @@ app.post('/api/stores/register', storeRegisterLimiter, async (req: Request, res:
         : 'both';
 
     const cleanPhotos = sanitizeStorePhotos(photos);
+    assertTotalStoreMediaSize(null, null, cleanPhotos);
     const passwordHash = await bcrypt.hash(cleanPassword, 10);
     const nowIso = new Date().toISOString();
 
@@ -2157,6 +2300,8 @@ app.post('/api/stores/register', storeRegisterLimiter, async (req: Request, res:
       description: description?.trim() || null,
       address: address.trim(),
       landmark: landmark?.trim() || null,
+      locality: cleanLocality || null,
+      village: cleanVillage || null,
       city: cleanCity,
       district: cleanDistrict || null,
       state: cleanState || null,
@@ -2230,11 +2375,14 @@ app.post('/api/stores/register', storeRegisterLimiter, async (req: Request, res:
 // Customer Store Discovery: Returns real Admin-approved active stores across India, sorted by distance when coordinates are supplied
 app.get('/api/stores/nearby', async (req: Request, res: Response) => {
   try {
+    const rawSearchQuery = String(req.query.search || '').trim();
     const qLat = Number(req.query.lat);
     const qLng = Number(req.query.lng);
     const hasCoords = isValidCoordinate(qLat, qLng);
-    const search = String(req.query.search || '').trim().toLowerCase();
+    const search = rawSearchQuery.toLowerCase();
     const cityFilter = String(req.query.city || '').trim().toLowerCase();
+    const villageFilter = String(req.query.village || '').trim().toLowerCase();
+    const localityFilter = String(req.query.locality || '').trim().toLowerCase();
     const stateFilter = String(req.query.state || '').trim().toLowerCase();
     const districtFilter = String(req.query.district || '').trim().toLowerCase();
     const pincodeFilter = String(req.query.pincode || '').trim();
@@ -2245,7 +2393,13 @@ app.get('/api/stores/nearby', async (req: Request, res: Response) => {
       if (platformSettings.store_visibility_rule === 'approved_active_open_only' && st.is_open === false) {
         return false;
       }
-      if (cityFilter && !(st.city || '').toLowerCase().includes(cityFilter) && !(st.address || '').toLowerCase().includes(cityFilter)) {
+      if (cityFilter && !(st.city || '').toLowerCase().includes(cityFilter) && !(st.village || '').toLowerCase().includes(cityFilter) && !(st.address || '').toLowerCase().includes(cityFilter)) {
+        return false;
+      }
+      if (villageFilter && !(st.village || '').toLowerCase().includes(villageFilter) && !(st.city || '').toLowerCase().includes(villageFilter) && !(st.address || '').toLowerCase().includes(villageFilter)) {
+        return false;
+      }
+      if (localityFilter && !(st.locality || '').toLowerCase().includes(localityFilter) && !(st.landmark || '').toLowerCase().includes(localityFilter) && !(st.address || '').toLowerCase().includes(localityFilter)) {
         return false;
       }
       if (stateFilter && !(st.state || '').toLowerCase().includes(stateFilter) && !(st.address || '').toLowerCase().includes(stateFilter)) {
@@ -2273,10 +2427,9 @@ app.get('/api/stores/nearby', async (req: Request, res: Response) => {
             availableProductSearchTermsMap[p.store_id] = [];
           }
           availableProductNamesMap[p.store_id].push(p.name);
-          availableProductSearchTermsMap[p.store_id].push(p.name.toLowerCase());
-          if (p.brand) {
-            availableProductSearchTermsMap[p.store_id].push(String(p.brand).toLowerCase());
-          }
+          availableProductSearchTermsMap[p.store_id].push(
+            [p.name, p.brand || '', p.category_name || '', p.description || ''].filter(Boolean).join(' ')
+          );
         }
       }
     }
@@ -2293,18 +2446,8 @@ app.get('/api/stores/nearby', async (req: Request, res: Response) => {
     });
 
     if (search) {
-      enriched = enriched.filter(
-        st =>
-          st.name.toLowerCase().includes(search) ||
-          st.address.toLowerCase().includes(search) ||
-          (st.landmark && st.landmark.toLowerCase().includes(search)) ||
-          (st.city && st.city.toLowerCase().includes(search)) ||
-          (st.district && st.district.toLowerCase().includes(search)) ||
-          (st.state && st.state.toLowerCase().includes(search)) ||
-          (st.pincode && st.pincode.includes(search)) ||
-          (st.description && st.description.toLowerCase().includes(search)) ||
-          (Array.isArray(availableProductSearchTermsMap[st.id]) &&
-            availableProductSearchTermsMap[st.id].some(term => term.includes(search)))
+      enriched = enriched.filter(st =>
+        matchesStoreSearch(st, rawSearchQuery, availableProductSearchTermsMap[st.id])
       );
     }
 
@@ -2384,6 +2527,9 @@ app.post('/api/stores/:id/delivery-quote', async (req: Request, res: Response) =
     if (!store || store.approval_status !== 'approved' || store.is_active === false) {
       return res.status(404).json({ error: 'Store not found or unavailable.' });
     }
+    if (!isValidCoordinate(store.lat, store.lng)) {
+      return res.status(400).json({ error: 'Store location coordinates are unavailable.' });
+    }
 
     const cLat = Number(req.body?.customer_lat);
     const cLng = Number(req.body?.customer_lng);
@@ -2409,6 +2555,9 @@ app.post('/api/stores/:id/delivery-quote', async (req: Request, res: Response) =
         Number(store.delivery_fee || 0) === 0
           ? 'Free Store-Managed Delivery'
           : `Store-Managed Delivery (₹${store.delivery_fee})`,
+      store_lat: store.lat,
+      store_lng: store.lng,
+      store_address: store.address,
       warehouse_lat: store.lat,
       warehouse_lng: store.lng,
       warehouse_address: store.address,
@@ -2508,6 +2657,8 @@ app.put('/api/store-owner/my-store', requireAuth, requireRole(['store_owner']), 
       owner_phone,
       address,
       landmark,
+      locality,
+      village,
       city,
       district,
       state,
@@ -2592,8 +2743,9 @@ app.put('/api/store-owner/my-store', requireAuth, requireRole(['store_owner']), 
     if (logo_url !== undefined || banner_url !== undefined) {
       const oldSpecials = new Set([store.banner_url, store.logo_url].filter(Boolean));
       const extras = nextPhotos.filter(p => !oldSpecials.has(p) && p !== nextBanner && p !== nextLogo);
-      nextPhotos = [nextBanner, nextLogo, ...extras].filter((x): x is string => Boolean(x)).slice(0, 4);
+      nextPhotos = Array.from(new Set([nextBanner, nextLogo, ...extras].filter((x): x is string => Boolean(x)))).slice(0, 4);
     }
+    assertTotalStoreMediaSize(nextLogo, nextBanner, nextPhotos);
 
     const patch: Partial<StoreDoc> = {
       ...(name !== undefined && String(name).trim() ? { name: String(name).trim() } : {}),
@@ -2602,6 +2754,8 @@ app.put('/api/store-owner/my-store', requireAuth, requireRole(['store_owner']), 
       owner_phone: cleanOwnerPhone,
       ...(address !== undefined && String(address).trim() ? { address: String(address).trim() } : {}),
       ...(landmark !== undefined ? { landmark: landmark ? String(landmark).trim() : null } : {}),
+      ...(locality !== undefined ? { locality: locality ? String(locality).trim() : null } : {}),
+      ...(village !== undefined ? { village: village ? String(village).trim() : null } : {}),
       ...(city !== undefined ? { city: String(city).trim() } : {}),
       ...(district !== undefined ? { district: district ? String(district).trim() : null } : {}),
       ...(state !== undefined ? { state: state ? String(state).trim() : null } : {}),
@@ -2628,6 +2782,69 @@ app.put('/api/store-owner/my-store', requireAuth, requireRole(['store_owner']), 
     res.json({ message: 'Store settings updated successfully.', store: updated });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/store-owner/images', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const store = await getStoreForOwnerOr404(req.user!.id);
+    if (!store) return res.status(404).json({ error: 'Store not found.' });
+    const assets = await storeImagesRepo.listByStore(store.id);
+    res.json(assets);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/store-owner/upload-image', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const store = await getStoreForOwnerOr404(req.user!.id);
+    if (!store) return res.status(404).json({ error: 'Store not found.' });
+    if (store.approval_status !== 'approved' || store.is_active === false) {
+      return res.status(403).json({ error: 'Your store must be approved and active to upload product images.' });
+    }
+
+    const rawImage = req.body?.image_url ?? req.body?.data_url ?? req.body?.image;
+    if (typeof rawImage !== 'string' || !rawImage.trim()) {
+      return res.status(400).json({ error: 'Please provide a valid PNG, JPG, or WebP image.' });
+    }
+
+    const cleanImageUrl = sanitizeImageValue(rawImage);
+    if (!cleanImageUrl) {
+      return res.status(400).json({ error: 'Please provide a valid PNG, JPG, or WebP image.' });
+    }
+
+    const { asset, deduplicated } = await storeImagesRepo.findOrCreate(store.id, cleanImageUrl);
+    res.status(deduplicated ? 200 : 201).json({
+      id: asset.id,
+      image_url: asset.image_url,
+      hash: asset.hash,
+      deduplicated
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Image upload failed.' });
+  }
+});
+
+app.delete('/api/store-owner/images/:id', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const store = await getStoreForOwnerOr404(req.user!.id);
+    if (!store) return res.status(404).json({ error: 'Store not found.' });
+    if (store.approval_status !== 'approved' || store.is_active === false) {
+      return res.status(403).json({ error: 'Your store must be approved and active to manage store images.' });
+    }
+    const deleted = await storeImagesRepo.deleteForStore(store.id, req.params.id);
+    if (!deleted) {
+      return res.status(404).json({ error: 'Store image asset not found.' });
+    }
+    await logAudit(req.user!.id, 'store_owner', 'STORE_IMAGE_DELETED', 'store_image_assets', req.params.id, `Removed image asset from store #${store.id}`);
+    res.json({ message: 'Image removed from store library.' });
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (msg.toLowerCase().includes('forbidden')) {
+      return res.status(403).json({ error: msg });
+    }
+    res.status(500).json({ error: safeServerError(err) });
   }
 });
 
@@ -2672,12 +2889,25 @@ app.post('/api/store-owner/products', requireAuth, requireRole(['store_owner']),
       pricing_slabs
     } = req.body;
 
-    if (!name || !String(name).trim() || !unit || !String(unit).trim() || price === undefined || price === '') {
+    if (!name || !String(name).trim() || !unit || !String(unit).trim() || price === undefined || price === null || price === '') {
       return res.status(400).json({ error: 'Product name, unit, and selling price are required.' });
     }
 
+    const resolvedCatId =
+      category_id !== undefined && category_id !== null && category_id !== ''
+        ? Number(category_id)
+        : 1;
+    if (!Number.isInteger(resolvedCatId) || resolvedCatId <= 0) {
+      return res.status(400).json({ error: 'Please select a valid category.' });
+    }
+    const categoryDoc = await categoriesRepo.findById(resolvedCatId);
+    if (!categoryDoc || categoryDoc.is_active === false) {
+      return res.status(400).json({ error: 'Selected category does not exist or is inactive.' });
+    }
+
     const numPrice = Number(price);
-    const numMrp = mrp !== undefined && mrp !== null && mrp !== '' ? Number(mrp) : numPrice;
+    const hasExplicitMrp = mrp !== undefined && mrp !== null && mrp !== '';
+    const numMrp = hasExplicitMrp ? Number(mrp) : numPrice;
     const rawStock = stock !== undefined && stock !== null && stock !== '' ? Number(stock) : 0;
 
     if (!Number.isFinite(numPrice) || numPrice < 0) {
@@ -2685,6 +2915,9 @@ app.post('/api/store-owner/products', requireAuth, requireRole(['store_owner']),
     }
     if (!Number.isFinite(numMrp) || numMrp < 0) {
       return res.status(400).json({ error: 'MRP cannot be negative.' });
+    }
+    if (hasExplicitMrp && numMrp < numPrice) {
+      return res.status(400).json({ error: 'MRP cannot be less than selling price.' });
     }
     if (!Number.isFinite(rawStock) || rawStock < 0) {
       return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
@@ -2707,15 +2940,36 @@ app.post('/api/store-owner/products', requireAuth, requireRole(['store_owner']),
         ? Number(max_order_qty)
         : null;
 
+    if (!Number.isFinite(minOrderQty) || minOrderQty <= 0) {
+      return res.status(400).json({ error: 'Minimum order quantity must be greater than 0.' });
+    }
+    if (resolvedType === 'packaged' && !Number.isInteger(minOrderQty)) {
+      return res.status(400).json({ error: 'Minimum order quantity must be a whole number for packaged items.' });
+    }
+    if (maxOrderQty !== null) {
+      if (!Number.isFinite(maxOrderQty) || maxOrderQty <= 0) {
+        return res.status(400).json({ error: 'Maximum order quantity must be greater than 0.' });
+      }
+      if (resolvedType === 'packaged' && !Number.isInteger(maxOrderQty)) {
+        return res.status(400).json({ error: 'Maximum order quantity must be a whole number for packaged items.' });
+      }
+      if (maxOrderQty < minOrderQty) {
+        return res.status(400).json({ error: 'Maximum order quantity cannot be less than minimum order quantity.' });
+      }
+    }
+
     const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
     if (!slabCheck.valid) {
       return res.status(400).json({ error: slabCheck.error });
     }
 
     const cleanImageUrl = image_url ? sanitizeImageValue(image_url) : null;
+    if (cleanImageUrl) {
+      await storeImagesRepo.findOrCreate(store.id, cleanImageUrl).catch(() => {});
+    }
 
     const product = await productsRepo.create({
-      category_id: Number(category_id) || 1,
+      category_id: resolvedCatId,
       store_id: store.id,
       store_name: store.name,
       name: String(name).trim(),
@@ -2777,8 +3031,37 @@ app.put('/api/store-owner/products/:id', requireAuth, requireRole(['store_owner'
       pricing_slabs
     } = req.body;
 
+    if (name !== undefined && !String(name).trim()) {
+      return res.status(400).json({ error: 'Product name cannot be empty.' });
+    }
+    if (unit !== undefined && !String(unit).trim()) {
+      return res.status(400).json({ error: 'Product unit cannot be empty.' });
+    }
+    if (price !== undefined && (price === null || price === '')) {
+      return res.status(400).json({ error: 'Selling price cannot be empty.' });
+    }
+    if (stock !== undefined && (stock === null || stock === '')) {
+      return res.status(400).json({ error: 'Stock quantity cannot be empty.' });
+    }
+
+    let resolvedCategoryPatch: Record<string, any> = {};
+    if (category_id !== undefined) {
+      const nextCatId = Number(category_id);
+      if (!Number.isInteger(nextCatId) || nextCatId <= 0) {
+        return res.status(400).json({ error: 'Please select a valid category.' });
+      }
+      const categoryDoc = await categoriesRepo.findById(nextCatId);
+      if (!categoryDoc || categoryDoc.is_active === false) {
+        return res.status(400).json({ error: 'Selected category does not exist or is inactive.' });
+      }
+      resolvedCategoryPatch = { category_id: nextCatId };
+    }
+
     const numPrice = price !== undefined ? Number(price) : Number(existing.price);
-    const numMrp = mrp !== undefined && mrp !== null && mrp !== '' ? Number(mrp) : Number(existing.mrp ?? numPrice);
+    const hasExplicitMrp = mrp !== undefined && mrp !== null && mrp !== '';
+    const numMrp = hasExplicitMrp
+      ? Number(mrp)
+      : Math.max(Number(existing.mrp ?? numPrice), numPrice);
     const rawStock = stock !== undefined ? Number(stock) : Number(existing.stock);
 
     if (!Number.isFinite(numPrice) || numPrice < 0) {
@@ -2786,6 +3069,9 @@ app.put('/api/store-owner/products/:id', requireAuth, requireRole(['store_owner'
     }
     if (!Number.isFinite(numMrp) || numMrp < 0) {
       return res.status(400).json({ error: 'MRP cannot be negative.' });
+    }
+    if (hasExplicitMrp && numMrp < numPrice) {
+      return res.status(400).json({ error: 'MRP cannot be less than selling price.' });
     }
     if (!Number.isFinite(rawStock) || rawStock < 0) {
       return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
@@ -2813,6 +3099,33 @@ app.put('/api/store-owner/products/:id', requireAuth, requireRole(['store_owner'
       ? normalizeProductType(product_type, unit ? String(unit).trim() : existing.unit)
       : normalizeProductType(existing.product_type, existing.unit);
 
+    const nextMinOrderQty =
+      min_order_qty !== undefined
+        ? (min_order_qty === null || min_order_qty === '' ? 1 : Number(min_order_qty))
+        : Number(existing.min_order_qty || 1);
+    const nextMaxOrderQty =
+      max_order_qty !== undefined
+        ? (max_order_qty === null || max_order_qty === '' ? null : Number(max_order_qty))
+        : (existing.max_order_qty ?? null);
+
+    if (!Number.isFinite(nextMinOrderQty) || nextMinOrderQty <= 0) {
+      return res.status(400).json({ error: 'Minimum order quantity must be greater than 0.' });
+    }
+    if (resolvedType === 'packaged' && !Number.isInteger(nextMinOrderQty)) {
+      return res.status(400).json({ error: 'Minimum order quantity must be a whole number for packaged items.' });
+    }
+    if (nextMaxOrderQty !== null) {
+      if (!Number.isFinite(nextMaxOrderQty) || nextMaxOrderQty <= 0) {
+        return res.status(400).json({ error: 'Maximum order quantity must be greater than 0.' });
+      }
+      if (resolvedType === 'packaged' && !Number.isInteger(nextMaxOrderQty)) {
+        return res.status(400).json({ error: 'Maximum order quantity must be a whole number for packaged items.' });
+      }
+      if (nextMaxOrderQty < nextMinOrderQty) {
+        return res.status(400).json({ error: 'Maximum order quantity cannot be less than minimum order quantity.' });
+      }
+    }
+
     let slabsPatch: Record<string, any> = {};
     if (pricing_slabs !== undefined) {
       const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
@@ -2823,22 +3136,25 @@ app.put('/api/store-owner/products/:id', requireAuth, requireRole(['store_owner'
     }
 
     const cleanImageUrl = image_url !== undefined ? (image_url ? sanitizeImageValue(image_url) : null) : existing.image_url;
+    if (cleanImageUrl && image_url !== undefined) {
+      await storeImagesRepo.findOrCreate(store.id, cleanImageUrl).catch(() => {});
+    }
 
     const updated = await productsRepo.update(id, {
-      ...(category_id !== undefined ? { category_id: Number(category_id) } : {}),
+      ...resolvedCategoryPatch,
       ...(name ? { name: String(name).trim() } : {}),
       ...(brand !== undefined ? { brand: brand ? String(brand).trim().slice(0, 80) : null } : {}),
       ...(unit ? { unit: String(unit).trim() } : {}),
       ...(price !== undefined ? { price: numPrice } : {}),
-      ...(mrp !== undefined ? { mrp: numMrp } : {}),
+      ...(mrp !== undefined || price !== undefined ? { mrp: numMrp } : {}),
       discount_percent: discount,
       ...(stock !== undefined ? { stock: numStock } : {}),
       image_url: cleanImageUrl,
       ...(description !== undefined ? { description: description ? String(description).trim() : null } : {}),
       is_active: resolvedIsActive,
       product_type: resolvedType,
-      ...(min_order_qty !== undefined ? { min_order_qty: Number(min_order_qty) || 1 } : {}),
-      ...(max_order_qty !== undefined ? { max_order_qty: max_order_qty ? Number(max_order_qty) : null } : {}),
+      ...(min_order_qty !== undefined ? { min_order_qty: nextMinOrderQty } : {}),
+      ...(max_order_qty !== undefined ? { max_order_qty: nextMaxOrderQty } : {}),
       ...slabsPatch
     });
 
@@ -2945,13 +3261,7 @@ app.get('/api/store-owner/orders', requireAuth, requireRole(['store_owner']), as
     if (!store) return res.status(404).json({ error: 'Store not found.' });
 
     const orders = await ordersRepo.list({ store_id: store.id });
-    const itemsSnap = await getDocs(collection(firestoreDb, 'order_items'));
-    const itemsByOrder = new Map<number, any[]>();
-    for (const d of itemsSnap.docs) {
-      const it = d.data();
-      if (!itemsByOrder.has(it.order_id)) itemsByOrder.set(it.order_id, []);
-      itemsByOrder.get(it.order_id)!.push(it);
-    }
+    const itemsByOrder = await ordersRepo.listItemsForOrders(orders.map(o => o.id));
 
     res.json(
       orders.map(o => {
@@ -3180,12 +3490,12 @@ app.get('/api/admin/stores/:id', requireAuth, requireRole(['admin']), async (req
     const store = await storesRepo.findById(id);
     if (!store) return res.status(404).json({ error: 'Store not found.' });
 
-    const [products, orders, itemsMap, allComplaints] = await Promise.all([
+    const [products, orders, allComplaints] = await Promise.all([
       productsRepo.list({ store_id: id, includeInactive: true, includeWholesale: false }),
       ordersRepo.list({ store_id: id }),
-      ordersRepo.listItemsMap(),
       complaintsRepo.listAll()
     ]);
+    const itemsMap = await ordersRepo.listItemsForOrders(orders.map(o => o.id));
 
     const enrichedOrders = orders.map(o => ({
       ...o,
@@ -3319,11 +3629,11 @@ app.get('/api/admin/customers/:id/orders', requireAuth, requireRole(['admin']), 
       return res.status(404).json({ error: 'Customer not found.' });
     }
 
-    const [orders, itemsMap, allComplaints] = await Promise.all([
+    const [orders, allComplaints] = await Promise.all([
       ordersRepo.list({ customer_id: id }),
-      ordersRepo.listItemsMap(),
       complaintsRepo.listByReporter(id)
     ]);
+    const itemsMap = await ordersRepo.listItemsForOrders(orders.map(o => o.id));
 
     const totalSpent = orders
       .filter(o => o.status !== 'cancelled')

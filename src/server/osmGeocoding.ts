@@ -9,6 +9,8 @@ export interface OsmSuggestion {
   lng: number;
   category: string;
   landmark?: string;
+  locality?: string;
+  village?: string;
   city?: string;
   district?: string;
   state?: string;
@@ -24,11 +26,21 @@ export interface ReverseGeocodeResult {
   display_name: string;
   formatted_address: string;
   landmark: string;
+  locality?: string;
+  village?: string;
   city?: string;
   district?: string;
   state?: string;
   postcode?: string;
   source: 'nominatim' | 'photon' | 'coordinates';
+  network_error?: boolean;
+}
+
+export class LocationServiceUnavailableError extends Error {
+  constructor(message = 'Location search providers are temporarily unreachable. Please try again or pick your area on the map.') {
+    super(message);
+    this.name = 'LocationServiceUnavailableError';
+  }
 }
 
 const USER_AGENT = 'FMP-Supermart-India/1.0 (https://fmpsupermart.in)';
@@ -49,6 +61,8 @@ function formatDistanceLabel(km: number): number {
 function buildCompactAddress(addr: Record<string, any> | undefined, fallbackName: string): {
   formatted: string;
   landmark: string;
+  locality?: string;
+  village?: string;
   city?: string;
   district?: string;
   state?: string;
@@ -67,14 +81,16 @@ function buildCompactAddress(addr: Record<string, any> | undefined, fallbackName
     addr.tourism ||
     '';
   const road = addr.road || addr.pedestrian || addr.footway || addr.path || '';
-  const area =
+  const localityRaw = String(
     addr.neighbourhood ||
-    addr.suburb ||
-    addr.quarter ||
-    addr.residential ||
-    addr.hamlet ||
-    addr.village ||
-    '';
+      addr.suburb ||
+      addr.quarter ||
+      addr.residential ||
+      addr.locality ||
+      ''
+  ).trim();
+  const villageRaw = String(addr.village || addr.hamlet || '').trim();
+  const area = localityRaw || villageRaw;
   const town = String(addr.city || addr.town || addr.municipality || addr.village || addr.county || '').trim();
   const district = String(addr.state_district || addr.county || '').trim();
   const state = String(addr.state || '').trim();
@@ -93,6 +109,8 @@ function buildCompactAddress(addr: Record<string, any> | undefined, fallbackName
   return {
     formatted,
     landmark,
+    locality: localityRaw || undefined,
+    village: villageRaw || undefined,
     city: town || undefined,
     district: district || undefined,
     state: state || undefined,
@@ -109,7 +127,7 @@ function categorizeType(rawClass?: string, rawType?: string): string {
   if (c === 'amenity' || c === 'shop' || c === 'tourism' || c === 'historic' || t === 'place_of_worship') {
     return 'Landmark';
   }
-  if (c === 'place' || c === 'boundary' || ['city', 'town', 'village', 'hamlet', 'suburb', 'neighbourhood', 'locality'].includes(t)) {
+  if (c === 'place' || c === 'boundary' || ['city', 'town', 'village', 'hamlet', 'suburb', 'neighbourhood', 'locality', 'state', 'union_territory', 'district'].includes(t)) {
     return 'Area / Locality';
   }
   if (c === 'railway' || t.includes('station') || t.includes('bus')) {
@@ -118,7 +136,12 @@ function categorizeType(rawClass?: string, rawType?: string): string {
   return 'Location';
 }
 
-async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<any | null> {
+interface FetchJsonOutcome {
+  ok: boolean;
+  data: any | null;
+}
+
+async function fetchJsonWithOutcome(url: string, timeoutMs = 4500): Promise<FetchJsonOutcome> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -131,12 +154,12 @@ async function fetchJsonWithTimeout(url: string, timeoutMs = 4500): Promise<any 
       signal: controller.signal
     });
     clearTimeout(timer);
-    if (!res.ok) return null;
+    if (!res.ok) return { ok: false, data: null };
     const text = await res.text();
-    if (!text || text.trim().startsWith('<')) return null;
-    return JSON.parse(text);
+    if (!text || text.trim().startsWith('<')) return { ok: false, data: null };
+    return { ok: true, data: JSON.parse(text) };
   } catch {
-    return null;
+    return { ok: false, data: null };
   }
 }
 
@@ -157,7 +180,7 @@ function mapNominatimItem(
   const displayName = String(item?.display_name || '').trim();
   if (!displayName) return null;
 
-  const { formatted, landmark, city, district, state, postcode } = buildCompactAddress(item?.address, displayName);
+  const { formatted, landmark, locality, village, city, district, state, postcode } = buildCompactAddress(item?.address, displayName);
   const parts = displayName.split(',').map((s: string) => s.trim()).filter(Boolean);
   const title = String(item?.name || parts[0] || formatted).trim();
   const subtitleParts = parts.filter(p => p.toLowerCase() !== title.toLowerCase()).slice(0, 4);
@@ -171,6 +194,8 @@ function mapNominatimItem(
     lng,
     category: categorizeType(item?.class || item?.category, item?.type),
     landmark: landmark || title,
+    locality,
+    village,
     city,
     district,
     state,
@@ -204,9 +229,11 @@ function mapPhotonFeature(
     ? formatDistanceLabel(calculateHaversineKm(Number(refLat), Number(refLng), lat, lng))
     : null;
 
-  const name = String(props.name || props.street || props.locality || props.city || props.district || '').trim();
+  const name = String(props.name || props.street || props.locality || props.city || props.district || props.state || '').trim();
   if (!name) return null;
 
+  const locality = String(props.locality || props.suburb || '').trim() || undefined;
+  const village = props.osm_value === 'village' || props.osm_value === 'hamlet' ? String(props.name || '').trim() || undefined : undefined;
   const city = String(props.city || props.town || props.village || '').trim() || undefined;
   const district = String(props.district || props.county || '').trim() || undefined;
   const state = String(props.state || '').trim() || undefined;
@@ -216,7 +243,7 @@ function mapPhotonFeature(
   for (const field of [
     props.name,
     props.street,
-    props.locality || props.suburb,
+    locality,
     city,
     district && district !== city ? district : '',
     state,
@@ -242,7 +269,9 @@ function mapPhotonFeature(
     lat,
     lng,
     category: categorizeType(props.osm_key, props.osm_value),
-    landmark: String(props.street || props.locality || name).trim(),
+    landmark: String(props.street || locality || name).trim(),
+    locality,
+    village,
     city,
     district,
     state,
@@ -304,11 +333,40 @@ function deduplicateAndRank(items: OsmSuggestion[], query: string): OsmSuggestio
     .slice(0, 10);
 }
 
+interface PostalPinMetadata {
+  postOfficeNames: string[];
+  block?: string;
+  district?: string;
+  state?: string;
+}
+
+async function fetchIndiaPostPinMetadata(pin: string): Promise<PostalPinMetadata | null> {
+  const outcome = await fetchJsonWithOutcome(`https://api.postalpincode.in/pincode/${encodeURIComponent(pin)}`, 2800);
+  if (!outcome.ok || !Array.isArray(outcome.data)) return null;
+  const entry = outcome.data[0];
+  if (!entry || entry.Status !== 'Success' || !Array.isArray(entry.PostOffice) || entry.PostOffice.length === 0) {
+    return null;
+  }
+  const offices = entry.PostOffice;
+  const primary = offices[0];
+  return {
+    postOfficeNames: Array.from(
+      new Set<string>(
+        offices
+          .map((o: any) => String(o?.Name || '').trim())
+          .filter(Boolean)
+      )
+    ).slice(0, 4),
+    block: String(primary?.Block || primary?.Taluk || '').trim() || undefined,
+    district: String(primary?.District || '').trim() || undefined,
+    state: String(primary?.State || '').trim() || undefined
+  };
+}
+
 /**
- * Pan-India OpenStreetMap geocoding (Nominatim + Photon).
- * Supports cities, towns, villages, districts, states, landmarks, and 6-digit Indian PIN codes.
+ * Pan-India OpenStreetMap + India Post location lookup (throws on total upstream failure).
  */
-export async function searchOsmLocations(
+export async function searchOsmLocationsDetailed(
   rawQuery: string,
   refLat?: number,
   refLng?: number
@@ -333,45 +391,101 @@ export async function searchOsmLocations(
   const photonBias = hasRef ? `&lat=${Number(refLat)}&lon=${Number(refLng)}` : '';
   const photonUrl = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}${photonBias}&limit=10`;
 
-  const [nomData, nomPostalData, photonData] = await Promise.all([
-    fetchJsonWithTimeout(nomQueryUrl, 4500),
-    nomPostalUrl ? fetchJsonWithTimeout(nomPostalUrl, 4500) : Promise.resolve(null),
-    fetchJsonWithTimeout(photonUrl, 4000)
+  const [nomRes, nomPostalRes, photonRes, pinMeta] = await Promise.all([
+    fetchJsonWithOutcome(nomQueryUrl, 4500),
+    nomPostalUrl ? fetchJsonWithOutcome(nomPostalUrl, 4500) : Promise.resolve({ ok: true, data: null }),
+    fetchJsonWithOutcome(photonUrl, 4000),
+    isPinQuery ? fetchIndiaPostPinMetadata(q) : Promise.resolve(null)
   ]);
 
+  let anyProviderSucceeded = nomRes.ok || (nomPostalUrl !== null && nomPostalRes.ok) || photonRes.ok || Boolean(pinMeta);
   const collected: OsmSuggestion[] = [];
 
-  if (Array.isArray(nomPostalData)) {
-    for (const row of nomPostalData) {
+  if (Array.isArray(nomPostalRes.data)) {
+    for (const row of nomPostalRes.data) {
       const mapped = mapNominatimItem(row, refLat, refLng);
       if (mapped) collected.push(mapped);
     }
   }
 
-  if (Array.isArray(nomData)) {
-    for (const row of nomData) {
+  if (Array.isArray(nomRes.data)) {
+    for (const row of nomRes.data) {
       const mapped = mapNominatimItem(row, refLat, refLng);
       if (mapped) collected.push(mapped);
     }
   }
 
-  if (Array.isArray(photonData?.features)) {
-    for (const f of photonData.features) {
+  if (Array.isArray(photonRes.data?.features)) {
+    for (const f of photonRes.data.features) {
       const mapped = mapPhotonFeature(f, refLat, refLng);
       if (mapped) collected.push(mapped);
+    }
+  }
+
+  // Enrich 6-digit Indian PIN code results using India Post metadata (and geocode block/district when OSM lacked coordinates)
+  if (isPinQuery && pinMeta) {
+    const placeArea = pinMeta.block && pinMeta.block !== 'NA' ? pinMeta.block : pinMeta.postOfficeNames[0] || pinMeta.district || '';
+    if (collected.length > 0) {
+      for (const item of collected) {
+        if (!item.city && placeArea) item.city = placeArea;
+        if (!item.district && pinMeta.district) item.district = pinMeta.district;
+        if (!item.state && pinMeta.state) item.state = pinMeta.state;
+        if (!item.postcode) item.postcode = q;
+        if (!item.locality && pinMeta.postOfficeNames[0]) item.locality = pinMeta.postOfficeNames[0];
+        if (item.title === q && (placeArea || pinMeta.district)) {
+          const areaSummary = [placeArea || pinMeta.postOfficeNames[0], pinMeta.district, pinMeta.state]
+            .filter(Boolean)
+            .filter((v, idx, arr) => arr.findIndex(x => x!.toLowerCase() === v!.toLowerCase()) === idx)
+            .join(', ');
+          item.title = `${q} (${placeArea || pinMeta.district})`;
+          if (areaSummary) {
+            item.subtitle = areaSummary;
+            item.display_name = `${areaSummary}, ${q}`;
+          }
+        }
+      }
+    } else if (pinMeta.district || pinMeta.state) {
+      const fallbackQuery = [placeArea, pinMeta.district, pinMeta.state, 'India'].filter(Boolean).join(', ');
+      const pinAreaGeo = await fetchJsonWithOutcome(
+        `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=4&countrycodes=in&q=${encodeURIComponent(fallbackQuery)}`,
+        4000
+      );
+      if (pinAreaGeo.ok) anyProviderSucceeded = true;
+      if (Array.isArray(pinAreaGeo.data)) {
+        for (const row of pinAreaGeo.data) {
+          const mapped = mapNominatimItem(row, refLat, refLng, true);
+          if (mapped) {
+            mapped.postcode = q;
+            mapped.city = mapped.city || placeArea || pinMeta.district;
+            mapped.district = mapped.district || pinMeta.district;
+            mapped.state = mapped.state || pinMeta.state;
+            mapped.locality = mapped.locality || pinMeta.postOfficeNames[0];
+            mapped.title = `${q} (${placeArea || pinMeta.district})`;
+            mapped.subtitle = [pinMeta.postOfficeNames[0], pinMeta.district, pinMeta.state].filter(Boolean).join(', ');
+            mapped.display_name = `${mapped.subtitle || mapped.city}, ${q}`;
+            collected.push(mapped);
+            break;
+          }
+        }
+      }
     }
   }
 
   // Secondary India-qualified lookup if initial matches are sparse (helps smaller towns/villages)
   if (collected.length < 3 && !/\bindia\b/i.test(q) && !isPinQuery) {
     const nomIndiaUrl = `https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=8&countrycodes=in&q=${encodeURIComponent(`${q}, India`)}`;
-    const nomIndiaData = await fetchJsonWithTimeout(nomIndiaUrl, 4000);
-    if (Array.isArray(nomIndiaData)) {
-      for (const row of nomIndiaData) {
+    const nomIndiaRes = await fetchJsonWithOutcome(nomIndiaUrl, 4000);
+    if (nomIndiaRes.ok) anyProviderSucceeded = true;
+    if (Array.isArray(nomIndiaRes.data)) {
+      for (const row of nomIndiaRes.data) {
         const mapped = mapNominatimItem(row, refLat, refLng);
         if (mapped) collected.push(mapped);
       }
     }
+  }
+
+  if (!anyProviderSucceeded && collected.length === 0) {
+    throw new LocationServiceUnavailableError();
   }
 
   const ranked = deduplicateAndRank(collected, q);
@@ -379,6 +493,22 @@ export async function searchOsmLocations(
     searchCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, value: ranked });
   }
   return ranked;
+}
+
+/**
+ * Pan-India OpenStreetMap geocoding (Nominatim + Photon).
+ * Returns empty array on error for legacy callers.
+ */
+export async function searchOsmLocations(
+  rawQuery: string,
+  refLat?: number,
+  refLng?: number
+): Promise<OsmSuggestion[]> {
+  try {
+    return await searchOsmLocationsDetailed(rawQuery, refLat, refLng);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -395,16 +525,19 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
   }
 
   const nomUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=18&lat=${cleanLat}&lon=${cleanLng}`;
-  const nomData = await fetchJsonWithTimeout(nomUrl, 4500);
+  const nomRes = await fetchJsonWithOutcome(nomUrl, 4500);
+  const nomData = nomRes.data;
   if (nomData && (nomData.display_name || nomData.address)) {
     const rawDisplay = String(nomData.display_name || '').trim();
-    const { formatted, landmark, city, district, state, postcode } = buildCompactAddress(nomData.address, rawDisplay);
+    const { formatted, landmark, locality, village, city, district, state, postcode } = buildCompactAddress(nomData.address, rawDisplay);
     const result: ReverseGeocodeResult = {
       lat: cleanLat,
       lng: cleanLng,
       display_name: rawDisplay || formatted,
       formatted_address: formatted,
       landmark,
+      locality,
+      village,
       city,
       district,
       state,
@@ -416,8 +549,8 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
   }
 
   const photonUrl = `https://photon.komoot.io/reverse?lat=${cleanLat}&lon=${cleanLng}`;
-  const photonData = await fetchJsonWithTimeout(photonUrl, 4000);
-  const firstFeature = photonData?.features?.[0];
+  const photonRes = await fetchJsonWithOutcome(photonUrl, 4000);
+  const firstFeature = photonRes.data?.features?.[0];
   if (firstFeature) {
     const mapped = mapPhotonFeature(firstFeature, cleanLat, cleanLng);
     if (mapped) {
@@ -427,6 +560,8 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
         display_name: mapped.display_name,
         formatted_address: mapped.display_name,
         landmark: mapped.landmark || mapped.title,
+        locality: mapped.locality,
+        village: mapped.village,
         city: mapped.city,
         district: mapped.district,
         state: mapped.state,
@@ -444,6 +579,7 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
     display_name: `Pinned Location (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}), India`,
     formatted_address: `Pinned Location (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}), India`,
     landmark: '',
-    source: 'coordinates'
+    source: 'coordinates',
+    network_error: !nomRes.ok && !photonRes.ok
   };
 }

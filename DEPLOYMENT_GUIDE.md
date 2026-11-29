@@ -15,7 +15,10 @@ Configure environment secrets in your hosting provider (never commit `.env` file
 | `PORT` | Optional (Node host) | HTTP port for `node dist/server.js` (defaults to `3000` when unset). |
 | `JWT_SECRET` | **Yes** | Random secret **at least 32 characters long** (`openssl rand -hex 32`). Server refuses to start in production with missing, short, or placeholder secrets. |
 | `ALLOWED_ORIGINS` | **Recommended** | Comma-separated origin allowlist, e.g. `https://fmpsupermart.in,https://www.fmpsupermart.in`. If omitted in production, server enforces exact same-origin matching against `Host` / `X-Forwarded-Host`. |
-| `ALLOW_INSECURE_SEED_DEFAULTS` | **Keep `false`** | Must remain `false` in production so demo credentials and sample accounts are never created. |
+| `ALLOW_INSECURE_SEED_DEFAULTS` | **Keep `false`** | Must remain `false` in production; `NODE_ENV=production` also unconditionally blocks demo/test account seeding. |
+| `INITIAL_ADMIN_PHONE` | Optional | Primary admin phone number checked during startup (defaults to `9699925206`). Existing admin accounts are never reset. |
+| `INITIAL_ADMIN_PASSWORD` | Initial setup only | Optional bootstrap password (min 12 strong characters) used **only** if no admin account exists for `INITIAL_ADMIN_PHONE`; ignored once provisioned. |
+| `APP_URL` | Optional | Canonical HTTPS URL used when generating `robots.txt` and `sitemap.xml` when proxy host headers are absent. |
 
 ---
 

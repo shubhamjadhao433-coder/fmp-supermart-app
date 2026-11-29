@@ -15,6 +15,7 @@
         "city": { "type": "string", "description": "City, town, or village" },
         "pincode": { "type": "string", "description": "6-digit Indian PIN code" },
         "is_active": { "type": "boolean", "description": "Account status" },
+        "token_version": { "type": "number", "description": "Monotonic session revocation counter incremented on logout/password reset" },
         "password_changed_at": { "type": "string", "format": "date-time" },
         "created_at": { "type": "string", "format": "date-time" }
       },
@@ -296,6 +297,61 @@
         "created_at": { "type": "string", "format": "date-time" }
       },
       "required": ["product_id", "customer_id", "rating", "review_text"]
+    },
+    "favorites": {
+      "title": "Favorite",
+      "description": "Customer saved favorite grocery products",
+      "type": "object",
+      "properties": {
+        "customer_id": { "type": "number" },
+        "product_id": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["customer_id", "product_id"]
+    },
+    "store_image_assets": {
+      "title": "StoreImageAsset",
+      "description": "Deduplicated store-scoped uploaded image assets stored in Firestore",
+      "type": "object",
+      "properties": {
+        "store_id": { "type": "number" },
+        "hash": { "type": "string" },
+        "image_url": { "type": "string" },
+        "byte_length": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["store_id", "hash", "image_url"]
+    },
+    "audit_logs": {
+      "title": "AuditLog",
+      "description": "Immutable administrative and security event audit trail",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "number" },
+        "user_role": { "type": "string" },
+        "action": { "type": "string" },
+        "entity": { "type": "string" },
+        "entity_id": { "type": "string" },
+        "details": { "type": "string" },
+        "ip_address": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "entity", "details"]
+    },
+    "password_reset_requests": {
+      "title": "PasswordResetRequest",
+      "description": "Admin-assisted password reset support tickets",
+      "type": "object",
+      "properties": {
+        "phone": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "resolved"] },
+        "notes": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "resolved_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["phone", "status"]
     }
   },
   "firestore": {
@@ -354,6 +410,22 @@
     "/complaints/{complaintId}": {
       "schema": "complaints",
       "description": "Customer and store reported problems for admin review"
+    },
+    "/favorites/{favoriteId}": {
+      "schema": "favorites",
+      "description": "Customer favorite product bookmarks"
+    },
+    "/store_image_assets/{assetId}": {
+      "schema": "store_image_assets",
+      "description": "Deduplicated store image uploads"
+    },
+    "/audit_logs/{logId}": {
+      "schema": "audit_logs",
+      "description": "Security and operational audit events"
+    },
+    "/password_reset_requests/{requestId}": {
+      "schema": "password_reset_requests",
+      "description": "User password reset assistance tickets"
     }
   }
 }

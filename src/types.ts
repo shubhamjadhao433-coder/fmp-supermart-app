@@ -28,6 +28,8 @@ export interface Store {
   description?: string | null;
   address: string;
   landmark?: string | null;
+  locality?: string | null;
+  village?: string | null;
   city: string;
   district?: string | null;
   state?: string | null;
@@ -50,10 +52,15 @@ export interface Store {
   rejection_reason?: string | null;
   is_active: boolean;
   is_open: boolean;
+  schedule_is_open?: boolean;
+  schedule_note?: string | null;
   // Future monetization flags (strictly disabled during free launch)
   featured?: boolean;
   subscription_tier?: 'free';
   distance_km?: number | null;
+  within_delivery_radius?: boolean | null;
+  delivery_available?: boolean;
+  pickup_available?: boolean;
   product_count?: number;
   available_product_names?: string[];
   created_at: string;
@@ -199,6 +206,8 @@ export interface Order {
   distance_source?: string | null;
   customer_lat?: number | null;
   customer_lng?: number | null;
+  store_lat?: number | null;
+  store_lng?: number | null;
   warehouse_lat?: number | null;
   warehouse_lng?: number | null;
   delivery_fee_rule?: string | null;
@@ -439,6 +448,9 @@ export interface DeliveryQuote {
   max_delivery_distance_km: number;
   pricing_mode: 'slabs' | 'per_km';
   matched_slab_label?: string;
+  store_lat?: number;
+  store_lng?: number;
+  store_address?: string;
   warehouse_lat: number;
   warehouse_lng: number;
   warehouse_address?: string;
@@ -506,12 +518,14 @@ export interface OsmLocationSuggestion {
   lng: number;
   category: string;
   landmark?: string;
+  locality?: string;
+  village?: string;
   city?: string;
   district?: string;
   state?: string;
   postcode?: string;
   distance_km: number | null;
-  source: 'nominatim' | 'photon';
+  source: 'nominatim' | 'photon' | 'indiapost';
   is_nearby_fallback?: boolean;
 }
 
@@ -521,9 +535,12 @@ export interface ReverseGeocodeResponse {
   display_name: string;
   formatted_address: string;
   landmark: string;
+  locality?: string;
+  village?: string;
   city?: string;
   district?: string;
   state?: string;
   postcode?: string;
   source: 'nominatim' | 'photon' | 'coordinates';
+  network_error?: boolean;
 }

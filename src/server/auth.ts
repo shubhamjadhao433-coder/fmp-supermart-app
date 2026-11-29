@@ -10,7 +10,10 @@ function resolveJwtSecret(): string {
     'fmp_karanja_lad_supermart_jwt_secure_secret_2026_xyz',
     'secret',
     'changeme',
-    'jwt_secret'
+    'jwt_secret',
+    'your_jwt_secret',
+    'replace_with_32_char_secret',
+    'default_secret'
   ]);
 
   if (isProduction) {
@@ -42,27 +45,14 @@ export interface AuthUser {
   landmark?: string;
   pincode?: string;
   is_active?: boolean;
+  token_version?: number;
 }
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
 }
 
-export function generateToken(user: AuthUser): string {
-  return jwt.sign(
-    {
-      id: user.id,
-      phone: user.phone,
-      name: user.name,
-      role: user.role,
-      store_id: user.store_id ?? null
-    },
-    JWT_SECRET,
-    { expiresIn: '30d' }
-  );
-}
-
-export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+export function extractAuthToken(req: Request): string | undefined {
   let token: string | undefined;
 
   const authHeader = req.headers.authorization;
@@ -82,12 +72,43 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     token = cookies['token'] || cookies['fmp_supermart_token'] || cookies['fmp_token'];
   }
 
+  return token;
+}
+
+export function verifyTokenUserId(token: string): number | null {
+  try {
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
+    const userId = Number(decoded?.id);
+    return Number.isInteger(userId) && userId > 0 ? userId : null;
+  } catch {
+    return null;
+  }
+}
+
+export function generateToken(user: AuthUser): string {
+  return jwt.sign(
+    {
+      id: user.id,
+      phone: user.phone,
+      name: user.name,
+      role: user.role,
+      store_id: user.store_id ?? null,
+      tv: typeof user.token_version === 'number' ? user.token_version : 0
+    },
+    JWT_SECRET,
+    { expiresIn: '30d', algorithm: 'HS256' }
+  );
+}
+
+export async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const token = extractAuthToken(req);
+
   if (!token) {
     return res.status(401).json({ error: 'Authentication required. Please login.' });
   }
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET) as any;
+    const decoded = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] }) as any;
     const userId = Number(decoded?.id);
     if (!Number.isInteger(userId) || userId <= 0) {
       return res.status(401).json({ error: 'Invalid authentication token.' });
@@ -98,6 +119,19 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
 
     if (!user || user.is_active === false) {
       return res.status(401).json({ error: 'User account not found or deactivated.' });
+    }
+
+    if (user.role === 'rider') {
+      return res.status(403).json({ error: 'Platform delivery rider accounts have been retired.' });
+    }
+
+    // Invalidate JWTs revoked via explicit logout or password reset
+    const currentVersion = typeof user.token_version === 'number' ? user.token_version : 0;
+    if (
+      (typeof decoded.tv === 'number' && decoded.tv !== currentVersion) ||
+      (decoded.tv === undefined && currentVersion > 0)
+    ) {
+      return res.status(401).json({ error: 'Session invalidated. Please login again.' });
     }
 
     // Invalidate JWTs issued before an administrative password reset

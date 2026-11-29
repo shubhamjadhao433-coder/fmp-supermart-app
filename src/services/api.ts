@@ -372,6 +372,8 @@ export const api = {
     description?: string;
     address: string;
     landmark?: string;
+    locality?: string;
+    village?: string;
     city?: string;
     district?: string;
     state?: string;
@@ -398,6 +400,8 @@ export const api = {
     lat?: number;
     lng?: number;
     search?: string;
+    locality?: string;
+    village?: string;
     city?: string;
     state?: string;
     district?: string;
@@ -407,6 +411,8 @@ export const api = {
     if (typeof params?.lat === 'number' && Number.isFinite(params.lat)) q.set('lat', String(params.lat));
     if (typeof params?.lng === 'number' && Number.isFinite(params.lng)) q.set('lng', String(params.lng));
     if (params?.search) q.set('search', params.search);
+    if (params?.locality) q.set('locality', params.locality);
+    if (params?.village) q.set('village', params.village);
     if (params?.city) q.set('city', params.city);
     if (params?.state) q.set('state', params.state);
     if (params?.district) q.set('district', params.district);
@@ -447,6 +453,20 @@ export const api = {
 
   getStoreOwnerProducts: (): Promise<Product[]> =>
     fetchWithAuth('/api/store-owner/products'),
+
+  getStoreOwnerImages: (): Promise<Array<{ id: string; store_id: number; hash: string; image_url: string; byte_length: number; created_at: string }>> =>
+    fetchWithAuth('/api/store-owner/images'),
+
+  uploadStoreOwnerImage: (image_url: string): Promise<{ id: string; image_url: string; hash: string; deduplicated: boolean }> =>
+    fetchWithAuth('/api/store-owner/upload-image', {
+      method: 'POST',
+      body: JSON.stringify({ image_url })
+    }),
+
+  deleteStoreOwnerImage: (id: string): Promise<{ message: string }> =>
+    fetchWithAuth(`/api/store-owner/images/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    }),
 
   createStoreOwnerProduct: (product: Partial<Product>): Promise<Product> =>
     fetchWithAuth('/api/store-owner/products', { method: 'POST', body: JSON.stringify(product) }),

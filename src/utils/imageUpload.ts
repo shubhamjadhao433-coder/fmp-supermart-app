@@ -2,13 +2,28 @@
  * Compresses an uploaded browser image file (JPEG/PNG/WebP) via HTML5 Canvas
  * so store photos & product images stay safely within Firestore document limits (< 180 KB).
  */
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp'
+]);
+
+const ALLOWED_IMAGE_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
+
 export async function compressImageFileToDataUrl(
   file: File,
   maxDimension: number = 800,
   maxOutputBytes: number = 180_000
 ): Promise<string> {
-  if (!file || !file.type.startsWith('image/')) {
-    throw new Error('Please choose a valid image file (JPG, PNG, or WebP).');
+  const mime = String(file?.type || '').toLowerCase();
+  const hasValidMime = ALLOWED_IMAGE_MIME_TYPES.has(mime);
+  const hasValidExt = ALLOWED_IMAGE_EXTENSIONS.test(String(file?.name || ''));
+  if (!file || (!hasValidMime && !(mime === '' && hasValidExt))) {
+    throw new Error('Only JPG, PNG, and WebP images are supported.');
+  }
+  if (file.size <= 0) {
+    throw new Error('Selected image file is empty.');
   }
   if (file.size > 10 * 1024 * 1024) {
     throw new Error('Image file is too large (max 10 MB).');
@@ -28,8 +43,12 @@ export async function compressImageFileToDataUrl(
     image.src = rawDataUrl;
   });
 
-  let width = img.naturalWidth || img.width || maxDimension;
-  let height = img.naturalHeight || img.height || maxDimension;
+  if (!img.naturalWidth || !img.naturalHeight) {
+    throw new Error('Selected image appears corrupted or has zero dimensions.');
+  }
+
+  let width = img.naturalWidth;
+  let height = img.naturalHeight;
 
   if (width > maxDimension || height > maxDimension) {
     if (width >= height) {

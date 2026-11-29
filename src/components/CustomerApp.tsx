@@ -68,6 +68,8 @@ import {
 } from '../shared/quantityPricing.ts';
 import { OsmMapPicker } from './OsmMapPicker.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
+import { isValidCoordClient, formatDistanceLabel } from '../shared/locationFormat.ts';
+import { matchesProductSearch, matchesStoreSearch } from '../shared/productSearch.ts';
 
 interface CustomerAppProps {
   currentUser: User | null;
@@ -96,13 +98,21 @@ function makeOrderIdempotencyKey(): string {
 
 const CUSTOMER_LOCATION_STORAGE_KEY = 'fmp_customer_location';
 
-interface StoredCustomerLocation {
+interface AreaLocationMeta {
+  locality?: string;
+  city?: string;
+  village?: string;
+  district?: string;
+  state?: string;
+  pincode?: string;
+  accuracyMeters?: number;
+}
+
+interface StoredCustomerLocation extends AreaLocationMeta {
   lat: number;
   lng: number;
   confirmed: boolean;
   areaLabel: string;
-  deliveryAddress: string;
-  landmark: string;
   status: 'default' | 'gps_detected' | 'manual' | 'permission_denied' | 'error';
 }
 
@@ -114,14 +124,27 @@ function readStoredCustomerLocation(): StoredCustomerLocation | null {
     if (!parsed || typeof parsed !== 'object') return null;
     const lat = Number(parsed.lat);
     const lng = Number(parsed.lng);
-    const confirmed = Boolean(parsed.confirmed) && Number.isFinite(lat) && Number.isFinite(lng) && !(lat === 0 && lng === 0);
+    const confirmed =
+      Boolean(parsed.confirmed) &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      lat >= -90 &&
+      lat <= 90 &&
+      lng >= -180 &&
+      lng <= 180 &&
+      !(lat === 0 && lng === 0);
     return {
       lat: confirmed ? lat : 0,
       lng: confirmed ? lng : 0,
       confirmed,
       areaLabel: typeof parsed.areaLabel === 'string' && parsed.areaLabel.trim() ? parsed.areaLabel.trim() : 'All India',
-      deliveryAddress: typeof parsed.deliveryAddress === 'string' ? parsed.deliveryAddress : '',
-      landmark: typeof parsed.landmark === 'string' ? parsed.landmark : '',
+      locality: typeof parsed.locality === 'string' ? parsed.locality : undefined,
+      city: typeof parsed.city === 'string' ? parsed.city : undefined,
+      village: typeof parsed.village === 'string' ? parsed.village : undefined,
+      district: typeof parsed.district === 'string' ? parsed.district : undefined,
+      state: typeof parsed.state === 'string' ? parsed.state : undefined,
+      pincode: typeof parsed.pincode === 'string' ? parsed.pincode : undefined,
+      accuracyMeters: typeof parsed.accuracyMeters === 'number' && Number.isFinite(parsed.accuracyMeters) ? parsed.accuracyMeters : undefined,
       status:
         parsed.status === 'gps_detected' || parsed.status === 'manual'
           ? parsed.status
@@ -130,6 +153,21 @@ function readStoredCustomerLocation(): StoredCustomerLocation | null {
   } catch {
     return null;
   }
+}
+
+function formatDistanceShort(km: number | null | undefined): string | null {
+  if (typeof km !== 'number' || !Number.isFinite(km) || km < 0) return null;
+  if (km < 1) {
+    const meters = Math.round((km * 1000) / 10) * 10;
+    if (meters < 50) return '< 50 m';
+    return `${meters} m`;
+  }
+  return `${km < 10 ? km.toFixed(1) : Math.round(km)} km`;
+}
+
+function formatStoreDistance(km: number | null | undefined): string | null {
+  const short = formatDistanceShort(km);
+  return short ? `${short} away` : null;
 }
 
 function isOrderRejected(order: Order): boolean {
@@ -270,6 +308,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const [cartNotice, setCartNotice] = useState<string | null>(null);
 
   const initialSavedLocation = React.useMemo(() => readStoredCustomerLocation(), []);
+  const prevUserRef = React.useRef<User | null>(currentUser);
 
   // Checkout Form State
   const [deliveryType, setDeliveryType] = useState<'immediate' | 'scheduled'>('immediate');
@@ -277,12 +316,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const [scheduledSlot, setScheduledSlot] = useState<string>('09:00 AM - 12:00 PM (Morning Slot)');
   const [customerName, setCustomerName] = useState<string>(currentUser?.name || '');
   const [customerPhone, setCustomerPhone] = useState<string>(currentUser?.phone || '');
-  const [deliveryAddress, setDeliveryAddress] = useState<string>(
-    initialSavedLocation?.deliveryAddress || currentUser?.address || ''
-  );
-  const [landmark, setLandmark] = useState<string>(
-    initialSavedLocation?.landmark || currentUser?.landmark || ''
-  );
+  const [deliveryAddress, setDeliveryAddress] = useState<string>(currentUser?.address || '');
+  const [landmark, setLandmark] = useState<string>(currentUser?.landmark || '');
   const [checkoutSubmitting, setCheckoutSubmitting] = useState<boolean>(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
@@ -309,6 +344,15 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const [storeSearchQuery, setStoreSearchQuery] = useState<string>('');
   const [isLocationModalOpen, setIsLocationModalOpen] = useState<boolean>(false);
   const [areaLabel, setAreaLabel] = useState<string>(initialSavedLocation?.areaLabel || 'All India');
+  const [selectedAreaMeta, setSelectedAreaMeta] = useState<AreaLocationMeta>({
+    locality: initialSavedLocation?.locality,
+    city: initialSavedLocation?.city,
+    village: initialSavedLocation?.village,
+    district: initialSavedLocation?.district,
+    state: initialSavedLocation?.state,
+    pincode: initialSavedLocation?.pincode,
+    accuracyMeters: initialSavedLocation?.accuracyMeters
+  });
   const [locatingCustomer, setLocatingCustomer] = useState<boolean>(false);
   const [locationStatus, setLocationStatus] = useState<'default' | 'gps_detected' | 'manual' | 'permission_denied' | 'error'>(
     initialSavedLocation?.status || 'default'
@@ -435,7 +479,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const totalAmount = Math.round((cartSubtotal + deliveryCharge) * 100) / 100;
   const cartItemCount = cart.length;
 
-  // Persist customer selected location in localStorage
+  // Persist customer selected area location in localStorage (non-PII coordinates & area metadata)
   useEffect(() => {
     try {
       if (hasUserMovedPin && customerLat !== 0 && customerLng !== 0) {
@@ -446,8 +490,13 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
             lng: customerLng,
             confirmed: true,
             areaLabel,
-            deliveryAddress,
-            landmark,
+            locality: selectedAreaMeta.locality,
+            city: selectedAreaMeta.city,
+            village: selectedAreaMeta.village,
+            district: selectedAreaMeta.district,
+            state: selectedAreaMeta.state,
+            pincode: selectedAreaMeta.pincode,
+            accuracyMeters: selectedAreaMeta.accuracyMeters,
             status: locationStatus
           })
         );
@@ -457,7 +506,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     } catch {
       // ignore storage errors
     }
-  }, [customerLat, customerLng, hasUserMovedPin, areaLabel, deliveryAddress, landmark, locationStatus]);
+  }, [customerLat, customerLng, hasUserMovedPin, areaLabel, selectedAreaMeta, locationStatus]);
 
   // Dynamic Document Title, Meta Description & Canonical URL for SEO
   useEffect(() => {
@@ -632,33 +681,63 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     const onSuccess = async (pos: GeolocationPosition) => {
       const newLat = Number(pos.coords.latitude.toFixed(6));
       const newLng = Number(pos.coords.longitude.toFixed(6));
+      const accuracyMeters =
+        typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy)
+          ? Math.round(pos.coords.accuracy)
+          : undefined;
+      const isApproximate = typeof accuracyMeters === 'number' && accuracyMeters > 1500;
+
       setHasUserMovedPin(true);
       setCustomerLat(newLat);
       setCustomerLng(newLng);
       setLocationStatus('gps_detected');
+      setSelectedAreaMeta({ accuracyMeters });
 
+      let detectedCityLabel = '';
       try {
         const rev = await api.reverseGeocodeLocation(newLat, newLng);
         const revAddress = (rev?.formatted_address || rev?.display_name || '').trim();
         const revLandmark = (rev?.landmark || '').trim();
-        if (revAddress) {
+        const primaryArea = (rev?.locality || rev?.city || rev?.village || '').trim();
+        const stateTail = rev?.state ? `, ${rev.state}` : '';
+        if (primaryArea) {
+          detectedCityLabel = `${primaryArea}${stateTail}`;
+          setAreaLabel(detectedCityLabel);
+        } else if (revAddress) {
           const cleaned = revAddress.split(',').map(s => s.trim()).filter(Boolean).slice(0, 4).join(', ');
           if (cleaned) {
-            setDeliveryAddress(cleaned);
-            setAreaLabel(cleaned.split(',')[0] || 'Detected Location');
+            detectedCityLabel = cleaned.split(',')[0] || 'Detected Location';
+            setAreaLabel(detectedCityLabel);
           }
         } else {
           setAreaLabel(`${newLat.toFixed(3)}, ${newLng.toFixed(3)}`);
         }
+        if (revAddress) {
+          setDeliveryAddress(revAddress.split(',').map(s => s.trim()).filter(Boolean).slice(0, 4).join(', '));
+        }
         if (revLandmark) setLandmark(revLandmark);
+        setSelectedAreaMeta({
+          locality: rev?.locality,
+          city: rev?.city,
+          village: rev?.village,
+          district: rev?.district,
+          state: rev?.state,
+          pincode: rev?.postcode,
+          accuracyMeters
+        });
       } catch {
         setAreaLabel(`${newLat.toFixed(3)}, ${newLng.toFixed(3)}`);
       } finally {
         setLocatingCustomer(false);
         setLocationNotice({
-          type: 'success',
-          title: 'Current Location Detected',
-          message: 'Nearby grocery stores are now sorted by distance from your detected GPS location.'
+          type: isApproximate ? 'error' : 'success',
+          title: isApproximate ? 'Approximate GPS Location Detected' : 'Current Location Detected',
+          message: isApproximate && accuracyMeters
+            ? `Browser reported an approximate location (±${(accuracyMeters / 1000).toFixed(1)} km accuracy${detectedCityLabel ? ` near ${detectedCityLabel}` : ''}). Use "Select Location Manually" to search your exact area or PIN code if this looks off.`
+            : `Local stores are now sorted by distance from your detected GPS location${typeof accuracyMeters === 'number' ? ` (±${accuracyMeters} m)` : ''}.`,
+          steps: isApproximate
+            ? ['Tap "Select Location Manually" to enter your exact town, village, locality, or 6-digit PIN code.']
+            : undefined
         });
       }
     };
@@ -818,6 +897,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   }, [cartSignature, isCartOpen, fulfillmentType, cartStoreId]);
 
   useEffect(() => {
+    const wasLoggedIn = prevUserRef.current !== null;
+    prevUserRef.current = currentUser;
+
     if (currentUser) {
       loadUserData();
       setCustomerName(currentUser.name || '');
@@ -832,8 +914,12 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     } else {
       setCustomerName('');
       setCustomerPhone('');
-      setDeliveryAddress('');
-      setLandmark('');
+      if (wasLoggedIn) {
+        setDeliveryAddress('');
+        setLandmark('');
+        setDeliveryQuote(null);
+        setQuoteError(null);
+      }
       setFavorites([]);
       setFavoriteIds(new Set());
       setNotifications([]);
@@ -842,13 +928,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       setSelectedSavedAddressId(null);
       setSelectedOrderDetail(null);
       setIsProfileOpen(false);
-      setHasUserMovedPin(false);
-      setCustomerLat(0);
-      setCustomerLng(0);
-      setAreaLabel('All India');
-      setLocationStatus('default');
-      setDeliveryQuote(null);
-      setQuoteError(null);
     }
   }, [currentUser]);
 
@@ -1246,24 +1325,55 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     setNotifications(prev => prev.map(n => n.id === id ? { ...n, is_read: true } : n));
   };
 
-  // Filter Nearby Stores (matches store name, city/district/state/pincode, address/landmark, and available products)
+  // Separate genuinely local stores from distant stores across other cities when a customer location is active
+  const isStoreLocalForCustomer = (store: StoreType): boolean => {
+    if (!hasUserMovedPin) return true;
+    if (typeof store.distance_km === 'number' && Number.isFinite(store.distance_km)) {
+      const localThresholdKm = Math.max(Number(store.delivery_radius_km) || 5, 30);
+      if (store.distance_km <= localThresholdKm) return true;
+    }
+    const norm = (val?: string | null) => (val || '').trim().toLowerCase();
+    if (selectedAreaMeta.pincode && norm(store.pincode) === norm(selectedAreaMeta.pincode)) return true;
+    if (
+      selectedAreaMeta.city &&
+      (norm(store.city) === norm(selectedAreaMeta.city) || norm(store.village) === norm(selectedAreaMeta.city))
+    ) {
+      return true;
+    }
+    if (selectedAreaMeta.village && norm(store.village) === norm(selectedAreaMeta.village)) return true;
+    return false;
+  };
+
+  // Lookup map of store open status across home grid, detail modal, and favorites drawer
+  const storeOpenMap = React.useMemo(() => {
+    const map = new Map<number, boolean>();
+    for (const st of nearbyStores) {
+      map.set(st.id, Boolean(st.is_open && st.schedule_is_open !== false));
+    }
+    if (selectedStore) {
+      map.set(selectedStore.id, Boolean(selectedStore.is_open && selectedStore.schedule_is_open !== false));
+    }
+    return map;
+  }, [nearbyStores, selectedStore]);
+
+  // Filter Stores (matches store name, locality/city/village/district/state/pincode, address/landmark, and available products with synonyms & typo tolerance)
   const filteredNearbyStores = nearbyStores.filter(store => {
     if (!searchQuery.trim()) return true;
-    const q = searchQuery.toLowerCase();
-    const matchesStoreInfo =
-      store.name.toLowerCase().includes(q) ||
-      store.address.toLowerCase().includes(q) ||
-      (store.city || '').toLowerCase().includes(q) ||
-      (store.district || '').toLowerCase().includes(q) ||
-      (store.state || '').toLowerCase().includes(q) ||
-      (store.pincode || '').toLowerCase().includes(q) ||
-      (store.landmark || '').toLowerCase().includes(q) ||
-      (store.description || '').toLowerCase().includes(q);
-    const matchesAvailableProducts =
-      Array.isArray(store.available_product_names) &&
-      store.available_product_names.some(pName => pName.toLowerCase().includes(q));
-    return matchesStoreInfo || matchesAvailableProducts;
+    return matchesStoreSearch(store, searchQuery);
   });
+
+  const localNearbyStores = hasUserMovedPin
+    ? filteredNearbyStores.filter(isStoreLocalForCustomer)
+    : filteredNearbyStores;
+  const distantVerifiedStores = hasUserMovedPin
+    ? filteredNearbyStores.filter(s => !isStoreLocalForCustomer(s))
+    : [];
+
+  // Scope homepage products strictly to local area stores whenever customer location pin is active
+  const localCatalogStoreIds = React.useMemo(
+    () => new Set(nearbyStores.filter(isStoreLocalForCustomer).map(s => s.id)),
+    [nearbyStores, hasUserMovedPin, customerLat, customerLng, selectedAreaMeta]
+  );
 
   // Categories belonging to the selected store (or all active categories on home view)
   const displayedCategories = selectedStore
@@ -1284,8 +1394,12 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       )
     : categories;
 
-  // Filter & Sort Products (active store catalog uses storeSearchQuery; central catalog uses searchQuery)
-  const activeCatalog = selectedStore ? storeProducts : products;
+  // Filter & Sort Products (active store catalog uses storeSearchQuery; home catalog scopes by location when active)
+  const activeCatalog = selectedStore
+    ? storeProducts
+    : hasUserMovedPin
+      ? products.filter(p => p.store_id && localCatalogStoreIds.has(Number(p.store_id)))
+      : products;
   const activeProductSearch = selectedStore ? storeSearchQuery : searchQuery;
   const filteredProducts = activeCatalog.filter(product => {
     if (selectedCategory !== 'all' && product.category_name !== selectedCategory && product.category_slug !== selectedCategory) {
@@ -1295,13 +1409,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       return false;
     }
     if (activeProductSearch.trim()) {
-      const q = activeProductSearch.toLowerCase();
-      return (
-        product.name.toLowerCase().includes(q) ||
-        (product.brand || '').toLowerCase().includes(q) ||
-        (product.category_name || '').toLowerCase().includes(q) ||
-        (product.description && product.description.toLowerCase().includes(q))
-      );
+      return matchesProductSearch(product, activeProductSearch, {
+        includeStoreName: !selectedStore
+      });
     }
     return true;
   }).sort((a, b) => {
@@ -1552,21 +1662,32 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
               <div className="min-w-0">
                 <h2 className="font-extrabold text-sm sm:text-base text-gray-900 flex items-center gap-1.5">
                   <StoreIcon className="w-4 h-4 text-emerald-600 shrink-0" />
-                  <span>Nearby Grocery &amp; Kirana Stores</span>
+                  <span>{hasUserMovedPin ? `Local Grocery Stores Near ${areaLabel}` : 'Verified Grocery & Kirana Stores Across India'}</span>
                 </h2>
                 <p className="text-[11px] text-gray-600 mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
                   <MapPin className="w-3 h-3 text-emerald-600 shrink-0" />
                   <span className="font-semibold text-gray-800">{areaLabel}</span>
+                  {selectedAreaMeta.pincode && (
+                    <span className="text-[10px] font-mono bg-gray-100 text-gray-700 px-1.5 py-0.5 rounded">
+                      PIN {selectedAreaMeta.pincode}
+                    </span>
+                  )}
                   <span aria-hidden="true">·</span>
                   <span>
                     {locationStatus === 'gps_detected'
-                      ? 'GPS location detected'
+                      ? typeof selectedAreaMeta.accuracyMeters === 'number' && selectedAreaMeta.accuracyMeters > 1500
+                        ? `GPS (±${(selectedAreaMeta.accuracyMeters / 1000).toFixed(1)} km approx)`
+                        : 'GPS location detected'
                       : locationStatus === 'manual'
                       ? 'Selected manually'
-                      : 'All India Stores'}
+                      : 'All India'}
                   </span>
                   <span aria-hidden="true">·</span>
-                  <span>{nearbyStores.length} {nearbyStores.length === 1 ? 'store' : 'stores'} active</span>
+                  <span>
+                    {hasUserMovedPin
+                      ? `${localNearbyStores.length} local ${localNearbyStores.length === 1 ? 'store' : 'stores'}`
+                      : `${nearbyStores.length} ${nearbyStores.length === 1 ? 'store' : 'stores'} active`}
+                  </span>
                 </p>
               </div>
 
@@ -1654,7 +1775,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 <div key={i} className="bg-white rounded-2xl border border-gray-200 p-4 animate-pulse h-32" />
               ))}
             </div>
-          ) : filteredNearbyStores.length === 0 ? (
+          ) : localNearbyStores.length === 0 ? (
             <div className="bg-white rounded-2xl border border-dashed border-emerald-300 p-4 sm:p-5 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
               <div className="flex items-start gap-3 min-w-0">
                 <div className="w-10 h-10 rounded-xl bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
@@ -1663,13 +1784,17 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 <div className="min-w-0">
                   <div className="font-extrabold text-xs sm:text-sm text-gray-900">
                     {searchQuery.trim()
-                      ? `No nearby stores or products matching "${searchQuery}"`
-                      : 'No verified local kirana stores active near your location yet'}
+                      ? `No nearby stores or products matching "${searchQuery}"${hasUserMovedPin ? ` near ${areaLabel}` : ''}`
+                      : hasUserMovedPin
+                      ? `No verified local kirana stores near ${areaLabel} yet`
+                      : 'No verified local kirana stores active yet'}
                   </div>
                   <p className="text-[11px] text-gray-500 mt-0.5 leading-relaxed">
                     {searchQuery.trim()
                       ? 'Try searching another store name or product, or change your selected area.'
-                      : 'Browse available products below, change your selected area, or register your local kirana store for free.'}
+                      : hasUserMovedPin
+                      ? 'We do not invent fake stores for unserved areas. Try another nearby PIN/city, switch to All India, or register a local store for free.'
+                      : 'Select your area above or register your local grocery/kirana store for free.'}
                   </p>
                 </div>
               </div>
@@ -1683,6 +1808,30 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     Clear Search
                   </button>
                 )}
+                {hasUserMovedPin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHasUserMovedPin(false);
+                      setCustomerLat(0);
+                      setCustomerLng(0);
+                      setAreaLabel('All India');
+                      setSelectedAreaMeta({});
+                      setLocationStatus('default');
+                      setLocationNotice(null);
+                    }}
+                    className="px-3 py-2 bg-gray-100 hover:bg-gray-200 text-gray-800 rounded-xl font-bold text-xs cursor-pointer"
+                  >
+                    Browse All India
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsLocationModalOpen(true)}
+                  className="px-3 py-2 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl font-bold text-xs cursor-pointer"
+                >
+                  Change Location
+                </button>
                 <button
                   type="button"
                   onClick={() => onOpenAuth('store_register')}
@@ -1694,19 +1843,25 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
             </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {filteredNearbyStores.map(store => {
+              {localNearbyStores.map(store => {
                 const supportsDelivery = store.service_type === 'delivery' || store.service_type === 'both';
-                const supportsPickup = store.service_type === 'pickup' || store.service_type === 'both';
-                const withinRadius =
+                const supportsPickup = store.pickup_available ?? (store.service_type === 'pickup' || store.service_type === 'both');
+                const withinRadius = store.within_delivery_radius ?? (
                   typeof store.distance_km !== 'number' ||
                   !store.delivery_radius_km ||
-                  store.distance_km <= store.delivery_radius_km;
-                const deliveryAvailable = supportsDelivery && withinRadius;
+                  store.distance_km <= store.delivery_radius_km
+                );
+                const deliveryAvailable = store.delivery_available ?? (supportsDelivery && withinRadius);
+                const effectiveOpen = Boolean(store.is_open && store.schedule_is_open !== false);
+                const formattedDistance = formatStoreDistance(store.distance_km);
                 const hasStoreImage = Boolean(store.photos && store.photos.length > 0 && !brokenImages[`store-${store.id}`]);
-                const q = searchQuery.trim().toLowerCase();
-                const matchedProducts = q && Array.isArray(store.available_product_names)
-                  ? store.available_product_names.filter(p => p.toLowerCase().includes(q)).slice(0, 2)
+                const trimmedSearch = searchQuery.trim();
+                const matchedProducts = trimmedSearch && Array.isArray(store.available_product_names)
+                  ? store.available_product_names.filter(p => matchesProductSearch({ name: p }, trimmedSearch)).slice(0, 2)
                   : [];
+                const locationSubtitle = [store.locality, store.city || store.village, store.district, store.state]
+                  .filter(Boolean)
+                  .join(', ');
 
                 return (
                   <button
@@ -1733,34 +1888,37 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         <div className="flex items-start justify-between gap-1.5">
                           <h3 className="font-extrabold text-sm text-gray-900 truncate">{store.name}</h3>
                           <span className={`text-[10px] font-extrabold uppercase shrink-0 ${
-                            store.is_open ? 'text-emerald-700' : 'text-red-700'
+                            effectiveOpen ? 'text-emerald-700' : 'text-red-700'
                           }`}>
-                            {store.is_open ? 'Open' : 'Closed'}
+                            {effectiveOpen ? 'Open' : 'Closed'}
                           </span>
                         </div>
                         <p className="text-[11px] text-gray-500 truncate mt-0.5">
-                          {[store.address, store.city, store.state].filter(Boolean).join(', ')}
+                          {locationSubtitle || store.address}
                         </p>
                         <div className="flex items-center gap-1.5 text-[10px] text-gray-600 mt-1">
-                          <span className="font-bold text-gray-900 tabular-nums">
-                            {typeof store.distance_km === 'number'
-                              ? `${store.distance_km} km away`
-                              : store.city || 'Verified Store'}
+                          <span className="font-bold text-gray-900 tabular-nums shrink-0">
+                            {formattedDistance || store.city || store.village || 'Verified Store'}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="truncate">{store.opening_hours}</span>
                         </div>
+                        {!effectiveOpen && store.is_open && store.schedule_note && (
+                          <div className="text-[10px] text-amber-800 font-semibold truncate mt-0.5">
+                            {store.schedule_note}
+                          </div>
+                        )}
                       </div>
 
                       <div className="pt-1.5 border-t border-gray-100 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px]">
                         <span className={`font-semibold ${deliveryAvailable ? 'text-emerald-700' : 'text-gray-400'}`}>
                           Delivery: {deliveryAvailable
                             ? Number(store.delivery_fee) === 0 ? 'Free' : `₹${store.delivery_fee}`
-                            : supportsDelivery ? `Outside ${store.delivery_radius_km} km` : 'Unavailable'}
+                            : supportsDelivery ? `Outside ${store.delivery_radius_km} km` : 'Pickup Only'}
                         </span>
                         <span aria-hidden="true" className="text-gray-300">·</span>
                         <span className={`font-semibold ${supportsPickup ? 'text-emerald-700' : 'text-gray-400'}`}>
-                          Pickup: {supportsPickup ? 'Available' : 'Unavailable'}
+                          Pickup: {supportsPickup ? 'Available (Free)' : 'Unavailable'}
                         </span>
                       </div>
 
@@ -1775,17 +1933,92 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
               })}
             </div>
           )}
+
+          {!storesLoading && hasUserMovedPin && distantVerifiedStores.length > 0 && (
+            <div className="pt-2 space-y-2">
+              <div className="flex items-center justify-between gap-2 px-1">
+                <span className="text-[11px] font-bold text-gray-600">
+                  Other Verified Stores Across India ({distantVerifiedStores.length} outside {areaLabel} delivery zone)
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 opacity-90">
+                {distantVerifiedStores.map(store => {
+                  const supportsDelivery = store.service_type === 'delivery' || store.service_type === 'both';
+                  const supportsPickup = store.pickup_available ?? (store.service_type === 'pickup' || store.service_type === 'both');
+                  const effectiveOpen = Boolean(store.is_open && store.schedule_is_open !== false);
+                  const formattedDistance = formatStoreDistance(store.distance_km);
+                  const hasStoreImage = Boolean(store.photos && store.photos.length > 0 && !brokenImages[`store-${store.id}`]);
+                  const locationSubtitle = [store.locality, store.city || store.village, store.state]
+                    .filter(Boolean)
+                    .join(', ');
+
+                  return (
+                    <button
+                      type="button"
+                      key={store.id}
+                      onClick={() => handleOpenStore(store)}
+                      className="bg-white rounded-2xl border border-gray-200 hover:border-emerald-400 hover:shadow-sm transition p-3 text-left flex gap-3 cursor-pointer w-full min-w-0"
+                    >
+                      <div className="w-16 h-16 rounded-xl bg-amber-50 border border-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
+                        {hasStoreImage ? (
+                          <img
+                            src={store.photos[0]}
+                            alt={store.name}
+                            referrerPolicy="no-referrer"
+                            onError={() => setBrokenImages(prev => ({ ...prev, [`store-${store.id}`]: true }))}
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <StoreIcon className="w-6 h-6 text-amber-700" />
+                        )}
+                      </div>
+                      <div className="flex-1 min-w-0 flex flex-col justify-between gap-1">
+                        <div>
+                          <div className="flex items-start justify-between gap-1.5">
+                            <h3 className="font-extrabold text-xs text-gray-900 truncate">{store.name}</h3>
+                            <span className={`text-[10px] font-extrabold uppercase shrink-0 ${
+                              effectiveOpen ? 'text-emerald-700' : 'text-red-700'
+                            }`}>
+                              {effectiveOpen ? 'Open' : 'Closed'}
+                            </span>
+                          </div>
+                          <p className="text-[10px] text-gray-500 truncate mt-0.5">
+                            {locationSubtitle || store.address}
+                          </p>
+                          <div className="text-[10px] text-gray-700 font-bold tabular-nums mt-0.5">
+                            {formattedDistance || store.city || 'India'}
+                          </div>
+                        </div>
+                        <div className="pt-1 border-t border-gray-100 flex flex-wrap items-center gap-x-2 text-[10px]">
+                          <span className="text-gray-400 font-semibold">
+                            {supportsDelivery ? `Outside ${store.delivery_radius_km} km delivery` : 'Pickup Only'}
+                          </span>
+                          <span aria-hidden="true" className="text-gray-300">·</span>
+                          <span className={`font-semibold ${supportsPickup ? 'text-emerald-700' : 'text-gray-400'}`}>
+                            Pickup: {supportsPickup ? 'Available' : 'Unavailable'}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </section>
       ) : (
         <section className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 mt-4 w-full min-w-0">
           {(() => {
             const supportsDelivery = selectedStore.service_type === 'delivery' || selectedStore.service_type === 'both';
-            const supportsPickup = selectedStore.service_type === 'pickup' || selectedStore.service_type === 'both';
-            const withinRadius =
+            const supportsPickup = selectedStore.pickup_available ?? (selectedStore.service_type === 'pickup' || selectedStore.service_type === 'both');
+            const withinRadius = selectedStore.within_delivery_radius ?? (
               typeof selectedStore.distance_km !== 'number' ||
               !selectedStore.delivery_radius_km ||
-              selectedStore.distance_km <= selectedStore.delivery_radius_km;
-            const deliveryAvailable = supportsDelivery && withinRadius;
+              selectedStore.distance_km <= selectedStore.delivery_radius_km
+            );
+            const deliveryAvailable = selectedStore.delivery_available ?? (supportsDelivery && withinRadius);
+            const effectiveSelectedOpen = Boolean(selectedStore.is_open && selectedStore.schedule_is_open !== false);
+            const formattedSelectedDist = formatDistanceShort(selectedStore.distance_km);
             const hasBanner = Boolean(selectedStore.photos && selectedStore.photos.length > 0 && !brokenImages[`store-banner-${selectedStore.id}`]);
 
             return (
@@ -1814,9 +2047,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         <span>All Nearby Stores</span>
                       </button>
                       <span className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase ${
-                        selectedStore.is_open ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
+                        effectiveSelectedOpen ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
                       }`}>
-                        {selectedStore.is_open ? 'Open Now' : 'Closed'}
+                        {effectiveSelectedOpen ? 'Open Now' : 'Closed'}
                       </span>
                     </div>
                   </div>
@@ -1839,9 +2072,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                       </button>
 
                       <span className={`text-xs font-extrabold uppercase ${
-                        selectedStore.is_open ? 'text-emerald-700' : 'text-red-700'
+                        effectiveSelectedOpen ? 'text-emerald-700' : 'text-red-700'
                       }`}>
-                        {selectedStore.is_open ? 'Open Now' : 'Currently Closed'}
+                        {effectiveSelectedOpen ? 'Open Now' : 'Currently Closed'}
                       </span>
                     </div>
                   )}
@@ -1861,16 +2094,24 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         <span className="inline-flex items-center gap-1 min-w-0">
                           <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           <span className="break-words">
-                            {selectedStore.address}
-                            {selectedStore.landmark ? `, ${selectedStore.landmark}` : ''}
+                            {[
+                              selectedStore.address,
+                              selectedStore.locality,
+                              selectedStore.landmark,
+                              selectedStore.city || selectedStore.village,
+                              selectedStore.district,
+                              selectedStore.state
+                            ]
+                              .filter(Boolean)
+                              .join(', ')}
                             {selectedStore.pincode ? ` - ${selectedStore.pincode}` : ''}
                           </span>
                         </span>
-                        {typeof selectedStore.distance_km === 'number' && (
+                        {formattedSelectedDist && (
                           <>
                             <span aria-hidden="true">·</span>
                             <span className="font-bold text-gray-900 tabular-nums shrink-0">
-                              {selectedStore.distance_km} km from your location
+                              {formattedSelectedDist} from your location
                             </span>
                           </>
                         )}
@@ -1887,7 +2128,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             ? `${Number(selectedStore.delivery_fee) === 0 ? 'Free' : `₹${selectedStore.delivery_fee}`} (within ${selectedStore.delivery_radius_km} km)`
                             : supportsDelivery
                             ? `Unavailable beyond ${selectedStore.delivery_radius_km} km`
-                            : 'Unavailable'}
+                            : 'Pickup Only'}
                         </span>
                         <span aria-hidden="true" className="text-gray-300">·</span>
                         <span className={`font-semibold ${supportsPickup ? 'text-emerald-700' : 'text-gray-500'}`}>
@@ -1933,10 +2174,14 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     )}
                   </div>
 
-                  {!selectedStore.is_open && (
+                  {!effectiveSelectedOpen && (
                     <div className="bg-red-50 border border-red-200 text-red-800 rounded-xl p-2.5 text-xs font-semibold flex items-center gap-2">
                       <AlertCircle className="w-4 h-4 shrink-0" />
-                      <span>This store is currently closed and not accepting orders.</span>
+                      <span>
+                        {!selectedStore.is_open
+                          ? 'This store is currently closed and not accepting orders.'
+                          : selectedStore.schedule_note || 'This store is currently outside its scheduled opening hours.'}
+                      </span>
                     </div>
                   )}
                 </div>
@@ -2079,7 +2324,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
               const inCart = cart.find(i => i.product.id === product.id);
               const isFavorite = favoriteIds.has(product.id);
               const isOutOfStock = product.is_active === false || Number(product.stock) <= 0;
-              const isStoreClosed = Boolean(selectedStore && !selectedStore.is_open);
+              const isStoreClosed = selectedStore
+                ? !(selectedStore.is_open && selectedStore.schedule_is_open !== false)
+                : Boolean(product.store_id && storeOpenMap.get(Number(product.store_id)) === false);
               const pType = normalizeProductType(product.product_type, product.unit);
               const slabs = normalizeProductPriceSlabs(product.pricing_slabs, pType === 'loose' ? 'kg' : '');
               const lowestSlabPrice = slabs.length > 0 ? Math.min(...slabs.map(s => s.price_per_unit)) : null;
@@ -2087,7 +2334,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
               const minQty = Math.max(Number(product.min_order_qty) || 1, pType === 'loose' ? 0.1 : 1);
               const stepQty = pType === 'loose' && minQty < 1 ? 0.5 : 1;
               const hasDiscount = Number(product.mrp) > Number(product.price);
-              const hasProdImg = Boolean(product.image_url && !brokenImages[`prod-${product.id}`]);
+              const imgCacheKey = `prod-${product.id}-${product.image_url || ''}`;
+              const hasProdImg = Boolean(product.image_url && !brokenImages[imgCacheKey]);
 
               return (
                 <div
@@ -2105,7 +2353,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         alt={product.name}
                         loading="lazy"
                         referrerPolicy="no-referrer"
-                        onError={() => setBrokenImages(prev => ({ ...prev, [`prod-${product.id}`]: true }))}
+                        onError={() => setBrokenImages(prev => ({ ...prev, [imgCacheKey]: true }))}
                         className="w-full h-full object-cover group-hover:scale-105 transition duration-300"
                       />
                     ) : (
@@ -2146,12 +2394,18 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     )}
                   </div>
 
-                  {/* Clean Card Content: Name, Brand, Unit, Availability, Price, Add Button */}
+                  {/* Clean Card Content: Name, Brand, Store Badge, Unit, Availability, Price, Add Button */}
                   <div className="p-2 sm:p-3 flex-1 flex flex-col justify-between space-y-1.5 sm:space-y-2 min-w-0">
                     <div
                       onClick={() => handleOpenReviewsModal(product)}
                       className="min-w-0 cursor-pointer"
                     >
+                      {!selectedStore && product.store_name && (
+                        <div className="text-[9px] font-bold text-amber-800 bg-amber-50 px-1.5 py-0.5 rounded inline-flex items-center gap-1 mb-0.5 max-w-full truncate">
+                          <StoreIcon className="w-2.5 h-2.5 shrink-0" />
+                          <span className="truncate">{product.store_name}</span>
+                        </div>
+                      )}
                       {product.brand && (
                         <div className="text-[9px] sm:text-[10px] font-extrabold uppercase tracking-wide text-emerald-700 truncate">
                           {product.brand}
@@ -2369,10 +2623,10 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     ? `Store Pickup (${cartStore?.name || 'Store'}) • Zero Delivery Fee`
                     : deliveryQuote
                     ? !deliveryQuote.deliverable
-                      ? `Out of delivery range (${deliveryQuote.distance_km} km)`
+                      ? `Out of delivery range (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`})`
                       : deliveryQuote.delivery_fee === 0
-                      ? `🎉 Free Delivery (${deliveryQuote.distance_km} km) • Cash on Delivery`
-                      : `Delivery: ₹${deliveryQuote.delivery_fee} (${deliveryQuote.distance_km} km) • Cash on Delivery`
+                      ? `Free Delivery (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`}) • Cash on Delivery`
+                      : `Delivery: ₹${deliveryQuote.delivery_fee} (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`}) • Cash on Delivery`
                     : 'Distance-based Delivery • Cash on Delivery'}
                 </div>
               </div>
@@ -2705,10 +2959,12 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
         const stepSize = pType === 'loose' ? 0.5 : 1;
         const isSelectedUnavailable =
           selectedProduct.is_active === false || Number(selectedProduct.stock) <= 0;
-        const isClosedForSelected = Boolean(
-          selectedStore && selectedProduct.store_id === selectedStore.id && !selectedStore.is_open
-        );
-        const hasDetailImg = Boolean(selectedProduct.image_url && !brokenImages[`prod-${selectedProduct.id}`]);
+        const isClosedForSelected =
+          selectedStore && selectedProduct.store_id === selectedStore.id
+            ? !(selectedStore.is_open && selectedStore.schedule_is_open !== false)
+            : Boolean(selectedProduct.store_id && storeOpenMap.get(Number(selectedProduct.store_id)) === false);
+        const detailImgKey = `prod-${selectedProduct.id}-${selectedProduct.image_url || ''}`;
+        const hasDetailImg = Boolean(selectedProduct.image_url && !brokenImages[detailImgKey]);
 
         return (
           <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
@@ -2720,7 +2976,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                       src={selectedProduct.image_url}
                       alt={selectedProduct.name}
                       referrerPolicy="no-referrer"
-                      onError={() => setBrokenImages(prev => ({ ...prev, [`prod-${selectedProduct.id}`]: true }))}
+                      onError={() => setBrokenImages(prev => ({ ...prev, [detailImgKey]: true }))}
                       className="w-16 h-16 rounded-2xl object-cover border border-gray-200 shrink-0"
                     />
                   ) : (
@@ -3137,16 +3393,17 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                       const isAtMaxStock = maxOrderLimit > 0 && item.quantity >= maxOrderLimit;
                       const snapshotPricing = resolveProductQuantityPricing(item.product, item.quantity);
                       const hasItemPriceShift = qItem.valid && Math.abs(qItem.applied_unit_price - snapshotPricing.applied_unit_price) > 0.009;
+                      const cartImgKey = `prod-${item.product.id}-${item.product.image_url || ''}`;
 
                       return (
                         <div key={item.product?.id || `cart-${idx}`} className="py-3 space-y-1.5 text-xs">
                           <div className="flex items-start gap-3">
-                            {item.product.image_url && !brokenImages[`prod-${item.product.id}`] ? (
+                            {item.product.image_url && !brokenImages[cartImgKey] ? (
                               <img
                                 src={item.product.image_url}
                                 alt={item.product.name}
                                 referrerPolicy="no-referrer"
-                                onError={() => setBrokenImages(prev => ({ ...prev, [`prod-${item.product.id}`]: true }))}
+                                onError={() => setBrokenImages(prev => ({ ...prev, [cartImgKey]: true }))}
                                 className="w-12 h-12 object-cover rounded-xl border border-gray-200 shrink-0"
                               />
                             ) : (
@@ -3451,7 +3708,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                                 : quoteLoading
                                 ? 'Calculating road distance & delivery fee via OSRM...'
                                 : deliveryQuote
-                                ? `${deliveryQuote.distance_km} km from ${cartStore ? cartStore.name : 'Store'} • ${
+                                ? `${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`} from ${cartStore ? cartStore.name : 'Store'} • ${
                                     !deliveryQuote.deliverable
                                       ? 'Outside Zone'
                                       : deliveryQuote.delivery_fee === 0
@@ -3489,6 +3746,21 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             setCustomerLng(newLng);
                             setLocationStatus(meta?.source === 'gps' ? 'gps_detected' : 'manual');
                             setCheckoutError(null);
+                            const nextMeta: AreaLocationMeta = {
+                              locality: meta?.locality,
+                              city: meta?.city,
+                              village: meta?.village,
+                              district: meta?.district,
+                              state: meta?.state,
+                              pincode: meta?.postcode ? meta.postcode.replace(/\D/g, '').slice(0, 6) : undefined,
+                              accuracyMeters: meta?.accuracyMeters
+                            };
+                            setSelectedAreaMeta(nextMeta);
+                            const primaryLabel = (meta?.locality || meta?.city || meta?.village || '').trim();
+                            const stateTail = meta?.state ? `, ${meta.state}` : '';
+                            if (primaryLabel) {
+                              setAreaLabel(`${primaryLabel}${stateTail}`);
+                            }
                             if (displayAddress && displayAddress.trim()) {
                               const cleaned = displayAddress
                                 .split(',')
@@ -3498,7 +3770,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                                 .join(', ');
                               if (cleaned) {
                                 setDeliveryAddress(cleaned);
-                                setAreaLabel(meta?.city || cleaned.split(',')[0] || 'Selected Area');
+                                if (!primaryLabel) {
+                                  setAreaLabel(cleaned.split(',')[0] || 'Selected Area');
+                                }
                               }
                             }
                             if (meta?.landmark && meta.landmark.trim()) {
@@ -3707,7 +3981,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                           </span>
                         ) : deliveryQuote ? (
                           <span className="text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full">
-                            {deliveryQuote.distance_km} km • ~{deliveryQuote.duration_mins} mins
+                            {formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`} • ~{deliveryQuote.duration_mins} mins
                           </span>
                         ) : null}
                       </div>
@@ -3716,7 +3990,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         <div className="flex justify-between items-center text-[11px] text-gray-500">
                           <span>{cartStore ? `${cartStore.name} to Pin Distance:` : 'Store to Pin Distance:'}</span>
                           <span className="font-bold text-gray-800">
-                            {deliveryQuote.distance_km} km ({deliveryQuote.distance_source === 'osrm' ? 'OSRM Road' : 'Estimated'})
+                            {formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`} ({deliveryQuote.distance_source === 'osrm' ? 'OSRM Road' : 'Estimated'})
                           </span>
                         </div>
                       )}
@@ -3808,7 +4082,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
                     <span>
                       {deliveryQuote.reason ||
-                        `Your pinned location (${deliveryQuote.distance_km} km) is outside this store's ${deliveryQuote.max_delivery_distance_km} km delivery zone. Switch to Store Pickup or move the map pin closer to the store.`}
+                        `Your pinned location (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`}) is outside this store's ${deliveryQuote.max_delivery_distance_km} km delivery zone. Switch to Store Pickup or move the map pin closer to the store.`}
                     </span>
                   </div>
                 )}
@@ -4028,7 +4302,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             </div>
                             {typeof detail.distance_km === 'number' && (
                               <div className="text-emerald-800 font-semibold">
-                                Road Distance: {detail.distance_km} km
+                                Road Distance: {formatDistanceShort(detail.distance_km) || `${detail.distance_km} km`}
                               </div>
                             )}
                           </div>
@@ -4265,7 +4539,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                                   </div>
                                   {order.fulfillment_type !== 'pickup' && typeof order.distance_km === 'number' && (
                                     <div className="flex items-center justify-between text-[10px] text-emerald-800 font-semibold pt-0.5 border-t border-gray-100">
-                                      <span>📍 Road Distance: {order.distance_km} km</span>
+                                      <span>📍 Road Distance: {formatDistanceShort(order.distance_km) || `${order.distance_km} km`}</span>
                                       <span>
                                         Delivery Fee: {order.delivery_fee === 0 ? 'FREE' : `₹${order.delivery_fee}`}
                                       </span>
@@ -4405,15 +4679,21 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 </div>
               ) : (
                 favorites.map((fav, idx) => {
+                  const favType = normalizeProductType(fav.product_type, fav.unit);
+                  const favMinQty = Math.max(Number(fav.min_order_qty) || 1, favType === 'loose' ? 0.1 : 1);
                   const isFavUnavailable = fav.is_active === false || Number(fav.stock) <= 0;
+                  const isFavStoreClosed = Boolean(fav.store_id && storeOpenMap.get(Number(fav.store_id)) === false);
+                  const isFavInsufficientStock = !isFavUnavailable && favMinQty > Number(fav.stock);
+                  const isFavDisabled = isFavUnavailable || isFavStoreClosed || isFavInsufficientStock;
+                  const favImgKey = `prod-${fav.id}-${fav.image_url || ''}`;
                   return (
                     <div key={fav.id || `fav-${idx}`} className="py-3 flex items-center gap-3 text-xs">
-                      {fav.image_url && !brokenImages[`prod-${fav.id}`] ? (
+                      {fav.image_url && !brokenImages[favImgKey] ? (
                         <img
                           src={fav.image_url}
                           alt={fav.name}
                           referrerPolicy="no-referrer"
-                          onError={() => setBrokenImages(prev => ({ ...prev, [`prod-${fav.id}`]: true }))}
+                          onError={() => setBrokenImages(prev => ({ ...prev, [favImgKey]: true }))}
                           className="w-12 h-12 object-cover rounded-xl border border-gray-200 shrink-0"
                         />
                       ) : (
@@ -4422,6 +4702,9 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         </div>
                       )}
                       <div className="flex-1 min-w-0">
+                        {fav.store_name && (
+                          <div className="text-[10px] font-bold text-amber-800 truncate">{fav.store_name}</div>
+                        )}
                         <div className="font-bold text-gray-900 truncate">{fav.name}</div>
                         <div className="text-gray-500 text-[11px]">
                           {fav.brand ? `${fav.brand} • ` : ''}{fav.unit}
@@ -4433,23 +4716,33 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                               Unavailable
                             </span>
                           )}
+                          {isFavStoreClosed && !isFavUnavailable && (
+                            <span className="text-[10px] font-bold text-red-600 bg-red-50 px-1.5 py-0.5 rounded">
+                              Store Closed
+                            </span>
+                          )}
+                          {isFavInsufficientStock && (
+                            <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">
+                              Min {favMinQty} exceeds stock ({fav.stock})
+                            </span>
+                          )}
                         </div>
                       </div>
 
                       <button
-                        disabled={isFavUnavailable}
+                        disabled={isFavDisabled}
                         onClick={() => {
-                          if (isFavUnavailable) return;
-                          onAddToCart(fav);
+                          if (isFavDisabled) return;
+                          onAddToCart(fav, favMinQty);
                         }}
                         className={`px-3 py-1.5 rounded-xl font-bold text-xs shadow-xs transition flex items-center gap-1 shrink-0 ${
-                          isFavUnavailable
+                          isFavDisabled
                             ? 'bg-gray-100 text-gray-400 cursor-not-allowed'
                             : 'bg-emerald-600 hover:bg-emerald-700 text-white cursor-pointer'
                         }`}
                       >
-                        {!isFavUnavailable && <Plus className="w-3.5 h-3.5" />}
-                        <span>{isFavUnavailable ? 'Unavailable' : 'Add'}</span>
+                        {!isFavDisabled && <Plus className="w-3.5 h-3.5" />}
+                        <span>{isFavStoreClosed ? 'Closed' : isFavUnavailable || isFavInsufficientStock ? 'Unavailable' : 'Add'}</span>
                       </button>
                     </div>
                   );
@@ -4534,7 +4827,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <MapPin className="w-5 h-5 text-emerald-600" />
-                <h3 className="font-extrabold text-gray-900 text-base">Select Your Area</h3>
+                <h3 className="font-extrabold text-gray-900 text-base">Select Your Location (All India)</h3>
               </div>
               <button
                 type="button"
@@ -4544,9 +4837,26 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <p className="text-xs text-gray-500">
-              Search your neighborhood, landmark, or tap GPS to sort nearby kirana stores by distance.
+            <p className="text-xs text-gray-600 leading-relaxed">
+              Your location is used only to discover nearby local stores and check delivery radius. GPS is optional — search any Indian city, town, village, locality, or 6-digit PIN code below.
             </p>
+            {hasUserMovedPin && (
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 text-[11px] text-emerald-950 flex flex-wrap items-center justify-between gap-1.5">
+                <div className="min-w-0">
+                  <span className="font-bold">Selected: {areaLabel}</span>
+                  {(selectedAreaMeta.district || selectedAreaMeta.state || selectedAreaMeta.pincode) && (
+                    <span className="text-emerald-800 ml-1">
+                      ({[selectedAreaMeta.district, selectedAreaMeta.state, selectedAreaMeta.pincode].filter(Boolean).join(', ')})
+                    </span>
+                  )}
+                </div>
+                {typeof selectedAreaMeta.accuracyMeters === 'number' && selectedAreaMeta.accuracyMeters > 1500 && (
+                  <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                    ±{(selectedAreaMeta.accuracyMeters / 1000).toFixed(1)} km approx
+                  </span>
+                )}
+              </div>
+            )}
             <OsmMapPicker
               lat={hasUserMovedPin && customerLat !== 0 ? customerLat : 20.5937}
               lng={hasUserMovedPin && customerLng !== 0 ? customerLng : 78.9629}
@@ -4560,6 +4870,30 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 setCustomerLng(newLng);
                 setLocationStatus(meta?.source === 'gps' ? 'gps_detected' : 'manual');
                 setLocationNotice(null);
+
+                const nextMeta: AreaLocationMeta = {
+                  locality: meta?.locality,
+                  city: meta?.city,
+                  village: meta?.village,
+                  district: meta?.district,
+                  state: meta?.state,
+                  pincode: meta?.postcode ? meta.postcode.replace(/\D/g, '').slice(0, 6) : undefined,
+                  accuracyMeters: meta?.accuracyMeters
+                };
+                setSelectedAreaMeta(nextMeta);
+
+                const primaryLabel = (meta?.locality || meta?.city || meta?.village || '').trim();
+                const stateLabel = meta?.state ? `, ${meta.state}` : '';
+                if (primaryLabel) {
+                  setAreaLabel(`${primaryLabel}${stateLabel}`);
+                } else if (displayAddress && displayAddress.trim()) {
+                  const firstPart = displayAddress
+                    .split(',')
+                    .map(s => s.trim())
+                    .filter(Boolean)[0];
+                  setAreaLabel(firstPart || 'Selected Area');
+                }
+
                 if (displayAddress && displayAddress.trim()) {
                   const cleaned = displayAddress
                     .split(',')
@@ -4569,7 +4903,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     .join(', ');
                   if (cleaned) {
                     setDeliveryAddress(cleaned);
-                    setAreaLabel(meta?.city || cleaned.split(',')[0] || 'Selected Area');
                   }
                 }
                 if (meta?.landmark && meta.landmark.trim()) {
@@ -4586,6 +4919,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     setCustomerLat(0);
                     setCustomerLng(0);
                     setAreaLabel('All India');
+                    setSelectedAreaMeta({});
                     setLocationStatus('default');
                     setLocationNotice(null);
                     setIsLocationModalOpen(false);

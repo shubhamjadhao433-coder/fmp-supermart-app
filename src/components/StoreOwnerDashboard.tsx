@@ -43,6 +43,7 @@ import {
 } from '../types.ts';
 import { OsmMapPicker } from './OsmMapPicker.tsx';
 import { compressImageFileToDataUrl } from '../utils/imageUpload.ts';
+import { matchesProductSearch } from '../shared/productSearch.ts';
 
 interface StoreOwnerDashboardProps {
   currentUser: User;
@@ -104,6 +105,9 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   const [pSlabs, setPSlabs] = useState<ProductPriceSlab[]>([]);
   const [pFormError, setPFormError] = useState<string | null>(null);
   const [pSaving, setPSaving] = useState(false);
+  const [pImageUploading, setPImageUploading] = useState(false);
+  const [pPreviewError, setPPreviewError] = useState(false);
+  const [storeImageAssets, setStoreImageAssets] = useState<Array<{ id: string; image_url: string; hash: string }>>([]);
 
   // Inventory quick-edit & movement logs state
   const [inventorySearch, setInventorySearch] = useState('');
@@ -126,7 +130,9 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   const [sClosedDays, setSClosedDays] = useState<string[]>([]);
   const [sAddress, setSAddress] = useState('');
   const [sLandmark, setSLandmark] = useState('');
+  const [sLocality, setSLocality] = useState('');
   const [sCity, setSCity] = useState('');
+  const [sVillage, setSVillage] = useState('');
   const [sDistrict, setSDistrict] = useState('');
   const [sState, setSState] = useState('');
   const [sPincode, setSPincode] = useState('');
@@ -135,6 +141,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   const [sLogoUrl, setSLogoUrl] = useState('');
   const [sBannerUrl, setSBannerUrl] = useState('');
   const [sPhotos, setSPhotos] = useState<string[]>([]);
+  const [sMediaUploading, setSMediaUploading] = useState(false);
   const [sSaving, setSSaving] = useState(false);
 
   // Delivery Settings Form
@@ -167,7 +174,9 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
     setSClosedDays(Array.isArray(st.weekly_closed_days) ? st.weekly_closed_days : []);
     setSAddress(st.address);
     setSLandmark(st.landmark || '');
+    setSLocality(st.locality || '');
     setSCity(st.city || '');
+    setSVillage(st.village || '');
     setSDistrict(st.district || '');
     setSState(st.state || '');
     setSPincode(st.pincode || '');
@@ -188,13 +197,14 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [myRes, prodsRes, ordsRes, catsRes, notifsRes, logsRes] = await Promise.all([
+      const [myRes, prodsRes, ordsRes, catsRes, notifsRes, logsRes, imgsRes] = await Promise.all([
         api.getMyStore(),
         api.getStoreOwnerProducts(),
         api.getStoreOwnerOrders(),
         api.getCategories(),
         api.getNotifications().catch(() => [] as NotificationItem[]),
-        api.getStoreOwnerInventoryLogs().catch(() => [] as InventoryLogEntry[])
+        api.getStoreOwnerInventoryLogs().catch(() => [] as InventoryLogEntry[]),
+        api.getStoreOwnerImages().catch(() => [])
       ]);
       setStore(myRes.store);
       setStats(myRes.stats);
@@ -211,6 +221,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
       setCategories(catsRes);
       setNotifications(Array.isArray(notifsRes) ? notifsRes : []);
       setInventoryLogs(Array.isArray(logsRes) ? logsRes : []);
+      setStoreImageAssets(Array.isArray(imgsRes) ? imgsRes : []);
     } catch (err: any) {
       showToast(err?.message || 'Failed to load store data.', 'err');
     } finally {
@@ -297,6 +308,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
     setPIsActive(true);
     setPDesc('');
     setPImageUrl('');
+    setPPreviewError(false);
     setPMinQty('1');
     setPMaxQty('');
     setPSlabs([]);
@@ -317,6 +329,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
     setPIsActive(p.is_active !== false && Number(p.stock) > 0);
     setPDesc(p.description || '');
     setPImageUrl(p.image_url || '');
+    setPPreviewError(false);
     setPMinQty(String(p.min_order_qty || 1));
     setPMaxQty(p.max_order_qty ? String(p.max_order_qty) : '');
     setPSlabs(Array.isArray(p.pricing_slabs) ? p.pricing_slabs : []);
@@ -327,12 +340,28 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   const handleProductImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setPImageUploading(true);
+    setPFormError(null);
+    setPPreviewError(false);
     try {
       const dataUrl = await compressImageFileToDataUrl(file, 700, 160_000);
-      setPImageUrl(dataUrl);
+      const uploaded = await api.uploadStoreOwnerImage(dataUrl);
+      setPImageUrl(uploaded.image_url);
+      if (uploaded.deduplicated) {
+        showToast('Matched an existing image in your store library (deduplicated).');
+      } else {
+        setStoreImageAssets(prev => [
+          { id: uploaded.id, image_url: uploaded.image_url, hash: uploaded.hash },
+          ...prev.filter(a => a.id !== uploaded.id)
+        ]);
+        showToast('Product image uploaded and compressed.');
+      }
     } catch (err: any) {
-      showToast(err?.message || 'Image compression failed.', 'err');
+      const msg = err?.message || 'Image upload failed. Please choose a valid JPG, PNG, or WebP image.';
+      setPFormError(msg);
+      showToast(msg, 'err');
     } finally {
+      setPImageUploading(false);
       e.target.value = '';
     }
   };
@@ -347,8 +376,11 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
     }
 
     const numPrice = Number(pPrice);
-    const numMrp = pMrp !== '' ? Number(pMrp) : numPrice;
+    const hasMrpInput = pMrp.trim() !== '';
+    const numMrp = hasMrpInput ? Number(pMrp) : numPrice;
     const numStock = pStock !== '' ? Number(pStock) : 0;
+    const minQty = pMinQty.trim() !== '' ? Number(pMinQty) : 1;
+    const maxQty = pMaxQty.trim() !== '' ? Number(pMaxQty) : null;
 
     if (!Number.isFinite(numPrice) || numPrice < 0) {
       setPFormError('Selling price cannot be negative.');
@@ -358,14 +390,37 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
       setPFormError('MRP cannot be negative.');
       return;
     }
+    if (hasMrpInput && numMrp < numPrice) {
+      setPFormError('MRP cannot be less than selling price.');
+      return;
+    }
     if (!Number.isFinite(numStock) || numStock < 0) {
       setPFormError('Stock quantity cannot be negative.');
       return;
+    }
+    if (!Number.isFinite(minQty) || minQty <= 0) {
+      setPFormError('Minimum order quantity must be greater than 0.');
+      return;
+    }
+    if (pType === 'packaged' && !Number.isInteger(minQty)) {
+      setPFormError('Minimum order quantity must be a whole number for packaged items.');
+      return;
+    }
+    if (maxQty !== null) {
+      if (!Number.isFinite(maxQty) || maxQty <= 0 || maxQty < minQty) {
+        setPFormError('Maximum order quantity must be greater than or equal to Minimum Qty.');
+        return;
+      }
+      if (pType === 'packaged' && !Number.isInteger(maxQty)) {
+        setPFormError('Maximum order quantity must be a whole number for packaged items.');
+        return;
+      }
     }
 
     setPSaving(true);
     try {
       const finalActive = numStock <= 0 ? false : pIsActive;
+      const cleanImg = pImageUrl.trim();
       const payload: Partial<Product> = {
         category_id: Number(pCategoryId) || 1,
         name: pName.trim(),
@@ -377,9 +432,9 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
         stock: numStock,
         is_active: finalActive,
         description: pDesc.trim() || undefined,
-        image_url: pImageUrl.trim() || undefined,
-        min_order_qty: Number(pMinQty) || 1,
-        max_order_qty: pMaxQty ? Number(pMaxQty) : null,
+        image_url: (cleanImg || null) as any,
+        min_order_qty: minQty,
+        max_order_qty: maxQty,
         pricing_slabs: pSlabs
       };
 
@@ -455,12 +510,15 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   ) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setSMediaUploading(true);
     try {
       const dataUrl = await compressImageFileToDataUrl(file, 900, 180_000);
       setter(dataUrl);
+      showToast('Image compressed and ready. Save Store Settings to apply.');
     } catch (err: any) {
       showToast(err?.message || 'Image upload failed.', 'err');
     } finally {
+      setSMediaUploading(false);
       e.target.value = '';
     }
   };
@@ -468,6 +526,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
   const handleStorePhotoAdd = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
+    setSMediaUploading(true);
     try {
       const remaining = Math.max(0, 4 - sPhotos.length);
       const encoded: string[] = [];
@@ -475,10 +534,28 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
         encoded.push(await compressImageFileToDataUrl(f, 800, 180_000));
       }
       setSPhotos(prev => [...prev, ...encoded].slice(0, 4));
+      if (encoded.length > 0) {
+        showToast(`${encoded.length} photo${encoded.length > 1 ? 's' : ''} ready. Save Store Settings to apply.`);
+      }
     } catch (err: any) {
       showToast(err?.message || 'Failed to process photo.', 'err');
     } finally {
+      setSMediaUploading(false);
       e.target.value = '';
+    }
+  };
+
+  const handleDeleteStoreImageAsset = async (assetId: string, assetUrl: string) => {
+    try {
+      await api.deleteStoreOwnerImage(assetId);
+      setStoreImageAssets(prev => prev.filter(a => a.id !== assetId));
+      if (pImageUrl === assetUrl) {
+        setPImageUrl('');
+        setPPreviewError(false);
+      }
+      showToast('Image removed from store library.');
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to remove image from store library.', 'err');
     }
   };
 
@@ -522,7 +599,9 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
         opening_hours: sHours.trim() || undefined,
         address: sAddress.trim(),
         landmark: sLandmark.trim(),
+        locality: sLocality.trim() || null,
         city: sCity.trim(),
+        village: sVillage.trim() || null,
         district: sDistrict.trim() || null,
         state: sState.trim() || null,
         pincode: cleanPin,
@@ -619,16 +698,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
     if (productAvailabilityFilter === 'available' && !isAvail) return false;
     if (productAvailabilityFilter === 'unavailable' && isAvail) return false;
     if (productCategoryFilter !== 'all' && String(p.category_id) !== productCategoryFilter) return false;
-    if (productSearch.trim()) {
-      const q = productSearch.toLowerCase();
-      const hit =
-        p.name.toLowerCase().includes(q) ||
-        (p.brand || '').toLowerCase().includes(q) ||
-        (p.description || '').toLowerCase().includes(q) ||
-        (p.category_name || '').toLowerCase().includes(q) ||
-        (p.unit || '').toLowerCase().includes(q);
-      if (!hit) return false;
-    }
+    if (productSearch.trim() && !matchesProductSearch(p, productSearch)) return false;
     return true;
   });
 
@@ -640,14 +710,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
     if (inventoryFilter === 'available' && !isAvail) return false;
     if (inventoryFilter === 'low_stock' && !isLowStock) return false;
     if (inventoryFilter === 'out_of_stock' && Number(p.stock) > 0) return false;
-    if (inventorySearch.trim()) {
-      const q = inventorySearch.toLowerCase();
-      return (
-        p.name.toLowerCase().includes(q) ||
-        (p.category_name || '').toLowerCase().includes(q) ||
-        (p.unit || '').toLowerCase().includes(q)
-      );
-    }
+    if (inventorySearch.trim() && !matchesProductSearch(p, inventorySearch)) return false;
     return true;
   });
 
@@ -1379,16 +1442,31 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
             </div>
 
             {filteredProducts.length === 0 ? (
-              <div className="bg-white rounded-2xl border border-gray-200 p-8 text-center text-xs text-gray-500">
-                {products.length === 0
-                  ? 'No products added yet. Click "Add Product" to build your store catalog.'
-                  : 'No products match the selected search or filters.'}
+              <div className="bg-white rounded-2xl border border-gray-200 p-8 text-center text-xs text-gray-500 space-y-2.5">
+                <div>
+                  {products.length === 0
+                    ? 'No products added yet. Click "Add Product" to build your store catalog.'
+                    : 'No products match the selected search or filters.'}
+                </div>
+                {products.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setProductSearch('');
+                      setProductCategoryFilter('all');
+                      setProductAvailabilityFilter('all');
+                    }}
+                    className="px-3.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl text-xs font-bold cursor-pointer"
+                  >
+                    Reset Filters
+                  </button>
+                )}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                 {filteredProducts.map(prod => {
                   const isAvailable = prod.is_active !== false && Number(prod.stock) > 0;
-                  const imgKey = `prod-${prod.id}`;
+                  const imgKey = `prod-${prod.id}-${prod.image_url || ''}`;
                   return (
                     <div key={prod.id} className="bg-white rounded-2xl border border-gray-200 p-3.5 flex gap-3 shadow-xs">
                       <div className="w-20 h-20 rounded-xl bg-gray-100 border border-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
@@ -1561,7 +1639,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                   const isLowStock = isAvail && Number(prod.stock) <= 10;
                   const draftVal = stockDrafts[prod.id] ?? String(prod.stock);
                   const isBusy = savingStockId === prod.id;
-                  const imgKey = `inv-${prod.id}`;
+                  const imgKey = `inv-${prod.id}-${prod.image_url || ''}`;
 
                   return (
                     <div
@@ -1968,12 +2046,13 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <label className="font-bold text-gray-800">Store Logo</label>
-                    <label className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer">
+                    <label className={`px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer ${sMediaUploading ? 'opacity-60 pointer-events-none' : ''}`}>
                       <Camera className="w-3 h-3" />
-                      <span>Upload Logo</span>
+                      <span>{sMediaUploading ? 'Processing...' : 'Upload Logo'}</span>
                       <input
                         type="file"
-                        accept="image/*"
+                        accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                        disabled={sMediaUploading}
                         onChange={e => handleSingleImageUpload(e, setSLogoUrl)}
                         className="hidden"
                       />
@@ -2008,12 +2087,13 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
                     <label className="font-bold text-gray-800">Store Banner</label>
-                    <label className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer">
+                    <label className={`px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer ${sMediaUploading ? 'opacity-60 pointer-events-none' : ''}`}>
                       <Camera className="w-3 h-3" />
-                      <span>Upload Banner</span>
+                      <span>{sMediaUploading ? 'Processing...' : 'Upload Banner'}</span>
                       <input
                         type="file"
-                        accept="image/*"
+                        accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                        disabled={sMediaUploading}
                         onChange={e => handleSingleImageUpload(e, setSBannerUrl)}
                         className="hidden"
                       />
@@ -2163,14 +2243,14 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <label className="font-bold text-gray-700">Additional Store Gallery Photos (Up to 4)</label>
-                  <label className="px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl font-bold flex items-center gap-1 cursor-pointer">
+                  <label className={`px-3 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-xl font-bold flex items-center gap-1 cursor-pointer ${sMediaUploading || sPhotos.length >= 4 ? 'opacity-60 pointer-events-none' : ''}`}>
                     <Camera className="w-3.5 h-3.5" />
-                    <span>Add Photos</span>
+                    <span>{sMediaUploading ? 'Processing...' : 'Add Photos'}</span>
                     <input
                       type="file"
-                      accept="image/*"
+                      accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
                       multiple
-                      disabled={sPhotos.length >= 4}
+                      disabled={sMediaUploading || sPhotos.length >= 4}
                       onChange={handleStorePhotoAdd}
                       className="hidden"
                     />
@@ -2205,14 +2285,34 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                 />
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-bold text-gray-700 mb-1">City / Town / Village</label>
+                  <label className="block font-bold text-gray-700 mb-1">Locality / Area</label>
+                  <input
+                    type="text"
+                    value={sLocality}
+                    onChange={e => setSLocality(e.target.value)}
+                    placeholder="Area / Market / Ward"
+                    className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-gray-700 mb-1">City / Town</label>
                   <input
                     type="text"
                     value={sCity}
                     onChange={e => setSCity(e.target.value)}
-                    placeholder="City or village"
+                    placeholder="City or town"
+                    className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-gray-700 mb-1">Village (if rural)</label>
+                  <input
+                    type="text"
+                    value={sVillage}
+                    onChange={e => setSVillage(e.target.value)}
+                    placeholder="Village / Gram"
                     className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl"
                   />
                 </div>
@@ -2272,7 +2372,9 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                     setSLat(lat);
                     setSLng(lng);
                     if (addr && !sAddress.trim()) setSAddress(addr);
+                    if (meta?.locality && !sLocality.trim()) setSLocality(meta.locality);
                     if (meta?.city && !sCity.trim()) setSCity(meta.city);
+                    if (meta?.village && !sVillage.trim()) setSVillage(meta.village);
                     if (meta?.district && !sDistrict.trim()) setSDistrict(meta.district);
                     if (meta?.state && !sState.trim()) setSState(meta.state);
                     if (meta?.postcode && !sPincode.trim()) setSPincode(meta.postcode.replace(/\D/g, '').slice(0, 6));
@@ -2510,38 +2612,107 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                 />
               </label>
 
-              {/* Product Image Upload or URL */}
-              <div className="space-y-1.5">
+              {/* Product Image Upload, Store Image Picker or URL */}
+              <div className="space-y-2">
                 <div className="flex items-center justify-between">
-                  <label className="font-bold text-gray-700">Product Image</label>
-                  <label className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer">
+                  <label className="font-bold text-gray-700">Product Image (JPG, PNG, WebP)</label>
+                  <label className={`px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 rounded-lg text-[10px] font-bold flex items-center gap-1 cursor-pointer ${pImageUploading ? 'opacity-60 pointer-events-none' : ''}`}>
                     <Camera className="w-3 h-3" />
-                    <span>Upload Image</span>
-                    <input type="file" accept="image/*" onChange={handleProductImageUpload} className="hidden" />
+                    <span>{pImageUploading ? 'Uploading...' : 'Upload Image'}</span>
+                    <input
+                      type="file"
+                      accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp"
+                      disabled={pImageUploading}
+                      onChange={handleProductImageUpload}
+                      className="hidden"
+                    />
                   </label>
                 </div>
                 <input
                   type="text"
                   value={pImageUrl.startsWith('data:') ? '' : pImageUrl}
-                  onChange={e => setPImageUrl(e.target.value)}
-                  placeholder="Or paste image URL (https://...)"
+                  onChange={e => {
+                    setPPreviewError(false);
+                    setPImageUrl(e.target.value);
+                  }}
+                  placeholder={pImageUrl.startsWith('data:') ? 'Uploaded image attached (paste https:// URL to replace)' : 'Or paste image URL (https://...)'}
                   className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl"
                 />
                 {pImageUrl && (
-                  <div className="flex items-center gap-2">
-                    <img
-                      src={pImageUrl}
-                      alt="Preview"
-                      referrerPolicy="no-referrer"
-                      className="w-12 h-12 rounded-xl object-cover border border-gray-200"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setPImageUrl('')}
-                      className="text-[11px] font-bold text-red-600 cursor-pointer"
-                    >
-                      Remove Image
-                    </button>
+                  <div className="flex items-center gap-2.5">
+                    <div className="w-12 h-12 rounded-xl bg-gray-100 border border-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
+                      {!pPreviewError ? (
+                        <img
+                          src={pImageUrl}
+                          alt="Preview"
+                          referrerPolicy="no-referrer"
+                          onError={() => setPPreviewError(true)}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <Package className="w-5 h-5 text-gray-400" />
+                      )}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      {pPreviewError ? (
+                        <div className="text-[11px] font-bold text-amber-700">Image preview failed to load — check URL or upload a file.</div>
+                      ) : (
+                        <div className="text-[11px] font-semibold text-emerald-700">Image ready</div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPImageUrl('');
+                          setPPreviewError(false);
+                        }}
+                        className="text-[11px] font-bold text-red-600 cursor-pointer"
+                      >
+                        Remove Image
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {storeImageAssets.length > 0 && (
+                  <div className="pt-1 space-y-1">
+                    <div className="text-[10px] font-bold text-gray-500 uppercase tracking-wide">
+                      Reuse Store Library ({storeImageAssets.length})
+                    </div>
+                    <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                      {storeImageAssets.slice(0, 8).map(asset => {
+                        const isSelected = pImageUrl === asset.image_url;
+                        return (
+                          <div key={asset.id} className="relative shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPPreviewError(false);
+                                setPImageUrl(asset.image_url);
+                              }}
+                              title="Use existing uploaded image"
+                              className={`w-10 h-10 rounded-lg overflow-hidden border-2 cursor-pointer bg-gray-50 block ${
+                                isSelected ? 'border-amber-600 ring-1 ring-amber-400' : 'border-gray-200 hover:border-amber-400'
+                              }`}
+                            >
+                              <img
+                                src={asset.image_url}
+                                alt="Store asset"
+                                referrerPolicy="no-referrer"
+                                className="w-full h-full object-cover"
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteStoreImageAsset(asset.id, asset.image_url)}
+                              title="Remove from store library"
+                              aria-label="Remove image from store library"
+                              className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-gray-900/80 hover:bg-red-600 text-white flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>
@@ -2638,7 +2809,7 @@ export const StoreOwnerDashboard: React.FC<StoreOwnerDashboardProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={pSaving}
+                  disabled={pSaving || pImageUploading}
                   className="px-5 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl font-extrabold cursor-pointer disabled:opacity-50"
                 >
                   {pSaving ? 'Saving...' : editingProduct ? 'Save Changes' : 'Add Product'}

@@ -13,6 +13,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [showDesktopGuide, setShowDesktopGuide] = useState(false);
   const [isDismissed, setIsDismissed] = useState(false);
 
   // If already installed as PWA or user dismissed the prompt for this session
@@ -20,16 +21,75 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
     return null;
   }
 
-  // If not on iOS and install prompt is not yet ready, we still allow an informative click on Android/desktop
+  // If not on iOS and install prompt is not yet ready, show an inline install guide modal
   const handleTrigger = async () => {
     if (isInstallable) {
       await install();
     } else if (isIOS) {
       setShowIOSGuide(true);
     } else {
-      // Guide user on Chrome Android / Desktop how to install if browser hasn't fired beforeinstallprompt yet
-      alert('To install FMP Supermart on your phone:\n1. Tap the three dots (⋮) in Chrome menu.\n2. Tap "Install app" or "Add to Home screen".');
+      setShowDesktopGuide(true);
     }
+  };
+
+  const renderInstallGuideModal = () => {
+    if (!showIOSGuide && !showDesktopGuide) return null;
+    const isIosModal = showIOSGuide;
+    return (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
+        <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl text-gray-900 border border-gray-100">
+          <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-3">
+            <Smartphone className="w-6 h-6" />
+          </div>
+          <h3 className="text-base font-bold">
+            {isIosModal
+              ? 'Install FMP Supermart on iPhone / iPad'
+              : 'Install FMP Supermart App'}
+          </h3>
+          {isIosModal ? (
+            <div className="mt-3 space-y-2 text-xs text-gray-600">
+              <div className="flex items-start gap-2">
+                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
+                <p>Tap the <strong>Share</strong> button (box with upward arrow) in the Safari toolbar.</p>
+              </div>
+              <div className="flex items-start gap-2">
+                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
+                <p>Scroll down in the share menu and tap <strong>Add to Home Screen</strong>.</p>
+              </div>
+              <div className="flex items-start gap-2">
+                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
+                <p>Tap <strong>Add</strong> in the top right corner. The FMP icon will appear on your phone!</p>
+              </div>
+            </div>
+          ) : (
+            <div className="mt-3 space-y-2 text-xs text-gray-600">
+              <div className="flex items-start gap-2">
+                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
+                <p>Open your browser menu (<strong>⋮</strong> in Chrome Android or the install icon in the desktop address bar).</p>
+              </div>
+              <div className="flex items-start gap-2">
+                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
+                <p>Select <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
+              </div>
+              <div className="flex items-start gap-2">
+                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
+                <p>Confirm <strong>Install</strong> for full-screen app access and offline catalog browsing.</p>
+              </div>
+            </div>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowIOSGuide(false);
+              setShowDesktopGuide(false);
+            }}
+            className="mt-5 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 active:scale-98 transition shadow-sm cursor-pointer"
+          >
+            Got It
+          </button>
+        </div>
+      </div>
+    );
   };
 
   if (variant === 'banner') {
@@ -48,15 +108,17 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
 
           <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
               onClick={handleTrigger}
-              className="bg-white text-emerald-800 text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm hover:bg-emerald-50 active:scale-95 transition flex items-center gap-1.5"
+              className="bg-white text-emerald-800 text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm hover:bg-emerald-50 active:scale-95 transition flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>Install</span>
             </button>
             <button
+              type="button"
               onClick={() => setIsDismissed(true)}
-              className="text-white/70 hover:text-white p-1"
+              className="text-white/70 hover:text-white p-1 cursor-pointer"
               aria-label="Dismiss banner"
             >
               <X className="w-4 h-4" />
@@ -64,36 +126,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           </div>
         </div>
 
-        {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-            <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl text-gray-900 border border-gray-100">
-              <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-3">
-                <Smartphone className="w-6 h-6" />
-              </div>
-              <h3 className="text-base font-bold">Install FMP Supermart on iPhone / iPad</h3>
-              <div className="mt-3 space-y-2 text-xs text-gray-600">
-                <div className="flex items-start gap-2">
-                  <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
-                  <p>Tap the <strong>Share</strong> button (box with upward arrow) in the Safari toolbar.</p>
-                </div>
-                <div className="flex items-start gap-2">
-                  <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
-                  <p>Scroll down in the share menu and tap <strong>Add to Home Screen</strong>.</p>
-                </div>
-                <div className="flex items-start gap-2">
-                  <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
-                  <p>Tap <strong>Add</strong> in the top right corner. The FMP icon will appear on your phone!</p>
-                </div>
-              </div>
-              <button
-                onClick={() => setShowIOSGuide(false)}
-                className="mt-5 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 active:scale-98 transition shadow-sm"
-              >
-                Got It
-              </button>
-            </div>
-          </div>
-        )}
+        {renderInstallGuideModal()}
       </>
     );
   }
@@ -101,8 +134,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   return (
     <>
       <button
+        type="button"
         onClick={handleTrigger}
-        className={`flex items-center gap-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 active:scale-95 transition font-medium px-2 sm:px-2.5 py-1.5 text-xs shrink-0 ${className}`}
+        className={`flex items-center gap-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 active:scale-95 transition font-medium px-2 sm:px-2.5 py-1.5 text-xs shrink-0 cursor-pointer ${className}`}
         title="Install FMP Supermart App"
         aria-label="Install App"
       >
@@ -110,36 +144,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         <span className="font-semibold hidden sm:inline">Install App</span>
       </button>
 
-      {showIOSGuide && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl text-gray-900 border border-gray-100">
-            <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-3">
-              <Smartphone className="w-6 h-6" />
-            </div>
-            <h3 className="text-base font-bold">Install FMP Supermart on iPhone / iPad</h3>
-            <div className="mt-3 space-y-2 text-xs text-gray-600">
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
-                <p>Tap the <strong>Share</strong> button (box with upward arrow) in the Safari toolbar.</p>
-              </div>
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
-                <p>Scroll down in the share menu and tap <strong>Add to Home Screen</strong>.</p>
-              </div>
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
-                <p>Tap <strong>Add</strong> in the top right corner. The FMP icon will appear on your phone!</p>
-              </div>
-            </div>
-            <button
-              onClick={() => setShowIOSGuide(false)}
-              className="mt-5 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 active:scale-98 transition shadow-sm"
-            >
-              Got It
-            </button>
-          </div>
-        </div>
-      )}
+      {renderInstallGuideModal()}
     </>
   );
 };

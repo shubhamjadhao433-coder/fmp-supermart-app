@@ -53,7 +53,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [storeName, setStoreName] = useState('');
   const [storeEmail, setStoreEmail] = useState('');
   const [storeDescription, setStoreDescription] = useState('');
+  const [storeLocality, setStoreLocality] = useState('');
   const [storeCity, setStoreCity] = useState('');
+  const [storeVillage, setStoreVillage] = useState('');
   const [storeDistrict, setStoreDistrict] = useState('');
   const [storeState, setStoreState] = useState('');
   const [storePincode, setStorePincode] = useState('');
@@ -85,7 +87,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setStoreName('');
     setStoreEmail('');
     setStoreDescription('');
+    setStoreLocality('');
     setStoreCity('');
+    setStoreVillage('');
     setStoreDistrict('');
     setStoreState('');
     setStorePincode('');
@@ -325,7 +329,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         description: storeDescription.trim() || undefined,
         address: address.trim(),
         landmark: landmark.trim() || undefined,
+        locality: storeLocality.trim() || undefined,
         city: storeCity.trim() || undefined,
+        village: storeVillage.trim() || undefined,
         district: storeDistrict.trim() || undefined,
         state: storeState.trim() || undefined,
         pincode: cleanStorePin || undefined,
@@ -913,8 +919,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   if (meta?.landmark && !landmark.trim()) {
                     setLandmark(meta.landmark);
                   }
+                  if (meta?.locality && !storeLocality.trim()) {
+                    setStoreLocality(meta.locality);
+                  }
                   if (meta?.city && !storeCity.trim()) {
                     setStoreCity(meta.city);
+                  }
+                  if (meta?.village && !storeVillage.trim()) {
+                    setStoreVillage(meta.village);
                   }
                   if (meta?.district && !storeDistrict.trim()) {
                     setStoreDistrict(meta.district);
@@ -941,14 +953,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
               <div>
-                <label className="block text-[10px] font-bold text-gray-700 mb-1">City / Town / Village</label>
+                <label className="block text-[10px] font-bold text-gray-700 mb-1">Locality / Area</label>
+                <input
+                  type="text"
+                  value={storeLocality}
+                  onChange={(e) => setStoreLocality(e.target.value)}
+                  placeholder="Area / Market / Ward"
+                  className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-900 outline-hidden focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-gray-700 mb-1">City / Town</label>
                 <input
                   type="text"
                   value={storeCity}
                   onChange={(e) => setStoreCity(e.target.value)}
-                  placeholder="City / Village"
+                  placeholder="City or Town"
+                  className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-900 outline-hidden focus:ring-2 focus:ring-amber-500"
+                />
+              </div>
+              <div>
+                <label className="block text-[10px] font-bold text-gray-700 mb-1">Village (if rural)</label>
+                <input
+                  type="text"
+                  value={storeVillage}
+                  onChange={(e) => setStoreVillage(e.target.value)}
+                  placeholder="Village / Gram"
                   className="w-full px-2.5 py-2 bg-gray-50 border border-gray-200 rounded-xl font-medium text-gray-900 outline-hidden focus:ring-2 focus:ring-amber-500"
                 />
               </div>

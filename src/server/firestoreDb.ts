@@ -19,17 +19,8 @@ import {
 } from 'firebase/firestore';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
-import {
-  DEFAULT_WAREHOUSE_LAT,
-  DEFAULT_WAREHOUSE_LNG,
-  DEFAULT_WAREHOUSE_ADDRESS,
-  DEFAULT_MAX_DELIVERY_DISTANCE_KM,
-  DEFAULT_DELIVERY_SLABS,
-  DeliverySlab,
-  normalizeDeliverySlabs,
-  calculateDeliveryFeeFromDistance
-} from './deliveryDistance.ts';
 import {
   QuantityPriceSlab,
   ProductPackagingType,
@@ -37,6 +28,7 @@ import {
   normalizeProductPriceSlabs,
   resolveProductQuantityPricing
 } from '../shared/quantityPricing.ts';
+import { matchesProductSearch } from '../shared/productSearch.ts';
 
 // Load config safely
 let firebaseConfig: any = null;
@@ -105,6 +97,7 @@ export interface UserDoc {
   pincode: string;
   is_active: boolean;
   password_changed_at?: string | null;
+  token_version?: number;
   created_at: string;
 }
 
@@ -254,6 +247,8 @@ export interface StoreDoc {
   description?: string | null;
   address: string;
   landmark?: string | null;
+  locality?: string | null;
+  village?: string | null;
   city: string;
   district?: string | null;
   state?: string | null;
@@ -292,10 +287,11 @@ export const storesRepo = {
   },
 
   async listApprovedActive(): Promise<StoreDoc[]> {
-    const snap = await getDocs(collection(firestoreDb, 'stores'));
+    const q = query(collection(firestoreDb, 'stores'), where('approval_status', '==', 'approved'));
+    const snap = await getDocs(q);
     return snap.docs
       .map(d => d.data() as StoreDoc)
-      .filter(s => s.approval_status === 'approved' && s.is_active !== false);
+      .filter(s => s.is_active !== false);
   },
 
   async findById(id: number): Promise<StoreDoc | null> {
@@ -385,6 +381,66 @@ export const complaintsRepo = {
     const updated = { ...snap.data(), ...data, id };
     await setDoc(ref, updated, { merge: true });
     return updated as ComplaintDoc;
+  }
+};
+
+// ----------------------------------------------------
+// STORE IMAGE ASSETS REPOSITORY (DEDUPLICATED STORAGE)
+// ----------------------------------------------------
+export interface StoreImageAssetDoc {
+  id: string;
+  store_id: number;
+  hash: string;
+  image_url: string;
+  byte_length: number;
+  created_at: string;
+}
+
+export const storeImagesRepo = {
+  computeHash(imageUrl: string): string {
+    return crypto.createHash('sha256').update(imageUrl).digest('hex');
+  },
+
+  async findOrCreate(storeId: number, cleanImageUrl: string): Promise<{ asset: StoreImageAssetDoc; deduplicated: boolean }> {
+    const hash = this.computeHash(cleanImageUrl);
+    const assetId = `${storeId}_${hash.slice(0, 24)}`;
+    const ref = doc(firestoreDb, 'store_image_assets', assetId);
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      return { asset: existing.data() as StoreImageAssetDoc, deduplicated: true };
+    }
+    const asset: StoreImageAssetDoc = {
+      id: assetId,
+      store_id: storeId,
+      hash,
+      image_url: cleanImageUrl,
+      byte_length: cleanImageUrl.length,
+      created_at: new Date().toISOString()
+    };
+    await setDoc(ref, asset);
+    return { asset, deduplicated: false };
+  },
+
+  async listByStore(storeId: number): Promise<StoreImageAssetDoc[]> {
+    const q = query(collection(firestoreDb, 'store_image_assets'), where('store_id', '==', storeId));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map(d => d.data() as StoreImageAssetDoc)
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  },
+
+  async deleteForStore(storeId: number, assetId: string): Promise<boolean> {
+    const cleanId = String(assetId || '').trim();
+    if (!cleanId) return false;
+    const ref = doc(firestoreDb, 'store_image_assets', cleanId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return false;
+    const data = snap.data() as StoreImageAssetDoc;
+    if (Number(data.store_id) !== Number(storeId)) {
+      throw new Error('Forbidden: You can only delete images belonging to your own store.');
+    }
+    await deleteDoc(ref);
+    return true;
   }
 };
 
@@ -533,26 +589,40 @@ export const productsRepo = {
     }
 
     if (filters?.category && filters.category !== 'all') {
+      const targetCat = String(filters.category).trim().toLowerCase();
       const matchCat = categories.find(
-        c => c.slug === filters.category || c.name.toLowerCase() === filters.category?.toLowerCase()
+        c =>
+          c.slug.toLowerCase() === targetCat ||
+          c.name.toLowerCase() === targetCat ||
+          String(c.id) === targetCat
       );
       if (matchCat) {
-        products = products.filter(p => p.category_id === matchCat.id);
+        products = products.filter(p => Number(p.category_id) === Number(matchCat.id));
+      } else {
+        products = [];
       }
     }
 
-    if (filters?.search) {
-      const s = filters.search.toLowerCase();
+    if (filters?.search && filters.search.trim()) {
+      const searchStr = filters.search;
       products = products.filter(p => {
         const cat = catMap.get(p.category_id);
         const st = p.store_id ? storeMap.get(p.store_id) : null;
-        return (
-          p.name.toLowerCase().includes(s) ||
-          (p.brand && p.brand.toLowerCase().includes(s)) ||
-          (p.description && p.description.toLowerCase().includes(s)) ||
-          String(p.id).includes(s) ||
-          (cat && cat.name.toLowerCase().includes(s)) ||
-          (st && st.name.toLowerCase().includes(s))
+        return matchesProductSearch(
+          {
+            id: p.id,
+            name: p.name,
+            brand: p.brand,
+            description: p.description,
+            category_name: cat?.name || 'Grocery',
+            unit: p.unit,
+            store_name: st?.name || p.store_name || null
+          },
+          searchStr,
+          {
+            includeStoreName: filters.store_id === undefined,
+            includeId: Boolean(filters.includeInactive)
+          }
         );
       });
     }
@@ -641,29 +711,32 @@ export const productsRepo = {
   },
 
   async adjustStock(id: number, newStock: number, reason: string, adminId: number): Promise<ProductDoc> {
+    if (!Number.isFinite(newStock) || newStock < 0) {
+      throw new Error('Stock quantity cannot be negative.');
+    }
+    const cleanStock = Math.round(newStock * 100) / 100;
+    const logId = await getNextId('inventory');
     const prodRef = doc(firestoreDb, 'products', String(id));
     return await runTransaction(firestoreDb, async (tx) => {
       const snap = await tx.get(prodRef);
       if (!snap.exists()) throw new Error('Product not found.');
       const prod = snap.data() as ProductDoc;
-      const diff = newStock - prod.stock;
+      const diff = Math.round((cleanStock - prod.stock) * 100) / 100;
 
       const updated = {
         ...prod,
-        stock: newStock,
+        stock: cleanStock,
         updated_at: new Date().toISOString()
       };
       tx.set(prodRef, updated, { merge: true });
 
-      // Inventory log
-      const logId = await getNextId('inventory');
       const logRef = doc(firestoreDb, 'inventory', String(logId));
       tx.set(logRef, {
         id: logId,
         product_id: id,
         change_type: 'manual_adjust',
         quantity_change: diff,
-        stock_after: newStock,
+        stock_after: cleanStock,
         reference_id: `ADMIN-${adminId}`,
         notes: reason || 'Admin manual stock adjustment',
         created_at: new Date().toISOString()
@@ -679,18 +752,24 @@ export const productsRepo = {
     storeId: number,
     isActiveOverride?: boolean
   ): Promise<ProductDoc> {
+    if (!Number.isFinite(newStock) || newStock < 0) {
+      throw new Error('Stock quantity cannot be negative.');
+    }
+    const cleanStock = Math.round(newStock * 100) / 100;
+    const logId = await getNextId('inventory');
     const prodRef = doc(firestoreDb, 'products', String(id));
     return await runTransaction(firestoreDb, async (tx) => {
       const snap = await tx.get(prodRef);
       if (!snap.exists()) throw new Error('Product not found.');
       const prod = snap.data() as ProductDoc;
+      if (prod.is_deleted) throw new Error('Product not found.');
       if (prod.store_id !== storeId) {
         throw new Error('Forbidden: You can only adjust inventory for your own store products.');
       }
 
-      const diff = Math.round((newStock - prod.stock) * 100) / 100;
+      const diff = Math.round((cleanStock - prod.stock) * 100) / 100;
       let nextActive: boolean;
-      if (newStock <= 0) {
+      if (cleanStock <= 0) {
         nextActive = false;
       } else if (typeof isActiveOverride === 'boolean') {
         nextActive = isActiveOverride;
@@ -702,22 +781,21 @@ export const productsRepo = {
 
       const updated: ProductDoc = {
         ...prod,
-        stock: newStock,
+        stock: cleanStock,
         is_active: nextActive,
         updated_at: new Date().toISOString()
       };
       tx.set(prodRef, updated, { merge: true });
 
-      const logId = await getNextId('inventory');
       const logRef = doc(firestoreDb, 'inventory', String(logId));
       tx.set(logRef, {
         id: logId,
         product_id: id,
         change_type: 'store_stock_adjust',
         quantity_change: diff,
-        stock_after: newStock,
+        stock_after: cleanStock,
         reference_id: `STORE-${storeId}`,
-        notes: newStock <= 0 ? 'Stock reached 0; product automatically marked unavailable' : 'Store owner stock update',
+        notes: cleanStock <= 0 ? 'Stock reached 0; product automatically marked unavailable' : 'Store owner stock update',
         created_at: new Date().toISOString()
       });
 
@@ -729,10 +807,19 @@ export const productsRepo = {
     const storeProducts = await this.list({ store_id: storeId, includeInactive: true, includeWholesale: false });
     const prodMap = new Map<number, any>(storeProducts.map(p => [Number(p.id), p]));
     if (prodMap.size === 0) return [];
-    const invSnap = await getDocs(collection(firestoreDb, 'inventory'));
-    return invSnap.docs
-      .map(d => d.data())
-      .filter((log: any) => prodMap.has(Number(log.product_id)))
+
+    const prodIds = Array.from(prodMap.keys());
+    const logs: any[] = [];
+    for (let i = 0; i < prodIds.length; i += 30) {
+      const chunk = prodIds.slice(i, i + 30);
+      const q = query(collection(firestoreDb, 'inventory'), where('product_id', 'in', chunk));
+      const snap = await getDocs(q);
+      for (const d of snap.docs) {
+        logs.push(d.data());
+      }
+    }
+
+    return logs
       .map((log: any) => ({
         ...log,
         product_name: prodMap.get(Number(log.product_id))?.name || `Product #${log.product_id}`,
@@ -769,6 +856,8 @@ export interface OrderDoc {
   distance_source?: string | null;
   customer_lat?: number | null;
   customer_lng?: number | null;
+  store_lat?: number | null;
+  store_lng?: number | null;
   warehouse_lat?: number | null;
   warehouse_lng?: number | null;
   delivery_fee_rule?: string | null;
@@ -906,11 +995,21 @@ export const ordersRepo = {
         productType: ProductPackagingType;
       }[] = [];
 
+      const aggregatedMap = new Map<number, number>();
       for (const it of items) {
-        const prodRef = doc(firestoreDb, 'products', String(it.product_id));
+        const pid = Number(it?.product_id);
+        const qty = Number(it?.quantity);
+        if (!Number.isFinite(pid) || pid <= 0 || !Number.isFinite(qty) || qty <= 0) {
+          throw new Error('Each order item must specify a valid product ID and positive quantity.');
+        }
+        aggregatedMap.set(pid, Math.round(((aggregatedMap.get(pid) || 0) + qty) * 100) / 100);
+      }
+
+      for (const [pid, totalQty] of aggregatedMap.entries()) {
+        const prodRef = doc(firestoreDb, 'products', String(pid));
         const prodSnap = await tx.get(prodRef);
         if (!prodSnap.exists()) {
-          throw new Error(`Product #${it.product_id} is no longer available.`);
+          throw new Error(`Product #${pid} is no longer available.`);
         }
         const product = prodSnap.data() as ProductDoc;
         if (product.is_deleted || product.is_active === false) {
@@ -923,7 +1022,7 @@ export const ordersRepo = {
           throw new Error(`"${product.name}" belongs to a local store. Please order it directly from that store.`);
         }
 
-        const resolved = resolveProductQuantityPricing(product, Number(it.quantity));
+        const resolved = resolveProductQuantityPricing(product, totalQty);
         if (!resolved.valid) {
           throw new Error(resolved.error || `Invalid order quantity for "${product.name}".`);
         }
@@ -949,8 +1048,8 @@ export const ordersRepo = {
       const handlingFee = 0;
       let distanceKm = orderPayload.distanceKm;
       const distanceSource = orderPayload.distanceSource;
-      const warehouseLat = storeDoc.lat;
-      const warehouseLng = storeDoc.lng;
+      const storeLat = storeDoc.lat;
+      const storeLng = storeDoc.lng;
       let matchedSlabLabel: string | null = null;
 
       if (storeDoc.min_order_amount > 0 && subtotal < storeDoc.min_order_amount) {
@@ -974,7 +1073,8 @@ export const ordersRepo = {
       const totalAmount = Math.round((subtotal + deliveryFee) * 100) / 100;
 
       // 3. Atomically deduct stock & write inventory logs
-      for (const vi of validatedItems) {
+      for (let vIdx = 0; vIdx < validatedItems.length; vIdx++) {
+        const vi = validatedItems[vIdx];
         const newStock = Math.max(0, Math.round((vi.product.stock - vi.requestedQty) * 100) / 100);
         const prodRef = doc(firestoreDb, 'products', String(vi.product.id));
         const stockPatch: Record<string, any> = {
@@ -986,7 +1086,7 @@ export const ordersRepo = {
         }
         tx.update(prodRef, stockPatch);
 
-        const logId = Date.now() + Math.floor(Math.random() * 10000);
+        const logId = Date.now() + vIdx * 1000 + Math.floor(Math.random() * 900);
         const logRef = doc(firestoreDb, 'inventory', String(logId));
         tx.set(logRef, {
           id: logId,
@@ -1030,8 +1130,10 @@ export const ordersRepo = {
         distance_source: distanceSource,
         customer_lat: orderPayload.customerLat,
         customer_lng: orderPayload.customerLng,
-        warehouse_lat: warehouseLat,
-        warehouse_lng: warehouseLng,
+        store_lat: storeLat,
+        store_lng: storeLng,
+        warehouse_lat: storeLat,
+        warehouse_lng: storeLng,
         delivery_fee_rule: matchedSlabLabel,
         payment_mode: resolvedPaymentMode,
         payment_method: resolvedPaymentMethod,
@@ -1158,7 +1260,17 @@ export const ordersRepo = {
   },
 
   async list(filters?: { customer_id?: number; rider_id?: number; store_id?: number }): Promise<OrderDoc[]> {
-    const snap = await getDocs(collection(firestoreDb, 'orders'));
+    let snap;
+    if (filters?.customer_id) {
+      snap = await getDocs(query(collection(firestoreDb, 'orders'), where('customer_id', '==', filters.customer_id)));
+    } else if (filters?.store_id) {
+      snap = await getDocs(query(collection(firestoreDb, 'orders'), where('store_id', '==', filters.store_id)));
+    } else if (filters?.rider_id) {
+      snap = await getDocs(query(collection(firestoreDb, 'orders'), where('rider_id', '==', filters.rider_id)));
+    } else {
+      snap = await getDocs(collection(firestoreDb, 'orders'));
+    }
+
     let orders = snap.docs.map(d => d.data() as OrderDoc);
     if (filters?.customer_id) {
       orders = orders.filter(o => o.customer_id === filters.customer_id);
@@ -1170,6 +1282,24 @@ export const ordersRepo = {
       orders = orders.filter(o => o.store_id === filters.store_id);
     }
     return orders.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+  },
+
+  async listItemsForOrders(orderIds: number[]): Promise<Map<number, OrderItemDoc[]>> {
+    const map = new Map<number, OrderItemDoc[]>();
+    const uniqueIds = Array.from(new Set(orderIds.filter(id => Number.isFinite(id) && id > 0)));
+    if (uniqueIds.length === 0) return map;
+
+    for (let i = 0; i < uniqueIds.length; i += 30) {
+      const chunk = uniqueIds.slice(i, i + 30);
+      const q = query(collection(firestoreDb, 'order_items'), where('order_id', 'in', chunk));
+      const snap = await getDocs(q);
+      for (const d of snap.docs) {
+        const it = d.data() as OrderItemDoc;
+        if (!map.has(it.order_id)) map.set(it.order_id, []);
+        map.get(it.order_id)!.push(it);
+      }
+    }
+    return map;
   },
 
   async listItemsMap(): Promise<Map<number, OrderItemDoc[]>> {
@@ -1188,10 +1318,9 @@ export const ordersRepo = {
     const orderSnap = await getDoc(orderRef);
     if (!orderSnap.exists()) return { order: null, items: [] };
 
-    const itemsSnap = await getDocs(collection(firestoreDb, 'order_items'));
-    const items = itemsSnap.docs
-      .map(d => d.data() as OrderItemDoc)
-      .filter(i => i.order_id === id);
+    const itemsQuery = query(collection(firestoreDb, 'order_items'), where('order_id', '==', id));
+    const itemsSnap = await getDocs(itemsQuery);
+    const items = itemsSnap.docs.map(d => d.data() as OrderItemDoc);
 
     return { order: orderSnap.data() as OrderDoc, items };
   },
@@ -1230,10 +1359,9 @@ export const ordersRepo = {
       }
 
       // Restore items stock (read ALL product docs before any writes)
-      const itemsSnap = await getDocs(collection(firestoreDb, 'order_items'));
-      const items = itemsSnap.docs
-        .map(d => d.data() as OrderItemDoc)
-        .filter(i => i.order_id === orderId);
+      const itemsQuery = query(collection(firestoreDb, 'order_items'), where('order_id', '==', orderId));
+      const itemsSnap = await getDocs(itemsQuery);
+      const items = itemsSnap.docs.map(d => d.data() as OrderItemDoc);
 
       const prodSnapshots = await Promise.all(
         items.map(async (item) => {
@@ -1257,7 +1385,7 @@ export const ordersRepo = {
           }
           tx.update(prodRef, restorePatch);
 
-          const logId = Date.now() + idx + Math.floor(Math.random() * 1000);
+          const logId = Date.now() + idx * 1000 + Math.floor(Math.random() * 900);
           tx.set(doc(firestoreDb, 'inventory', String(logId)), {
             id: logId,
             product_id: item.product_id,
@@ -1484,292 +1612,13 @@ export const ordersRepo = {
     });
 
     return completed;
-  },
-
-  async assignRider(id: number, rider: UserDoc): Promise<OrderDoc | null> {
-    const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const order = snap.data() as OrderDoc;
-
-    const nowIso = new Date().toISOString();
-    const updated: OrderDoc = {
-      ...order,
-      rider_id: rider.id,
-      rider_name: rider.name,
-      rider_phone: rider.phone,
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
-
-    // Notify rider
-    await notificationsRepo.create({
-      user_id: rider.id,
-      title: 'New Order Assigned 🛵',
-      message: `Order #${order.order_number} to ${order.customer_name} (${order.delivery_address}) assigned to you.`,
-      type: 'order',
-      order_id: id
-    });
-
-    // Notify customer
-    await notificationsRepo.create({
-      user_id: order.customer_id,
-      title: 'Delivery Partner Assigned 🛵',
-      message: `Delivery partner ${rider.name} (${rider.phone}) has been assigned to deliver order #${order.order_number}.`,
-      type: 'order',
-      order_id: id
-    });
-
-    return updated;
-  },
-
-  async updateDeliveryFee(id: number, newFee: number): Promise<OrderDoc | null> {
-    const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const order = snap.data() as OrderDoc;
-
-    if (['delivered', 'cancelled'].includes(order.status)) {
-      throw new Error(`Cannot alter delivery fee for an order that is already ${order.status}.`);
-    }
-
-    const tip = Number(order.tip_amount) || 0;
-    const newTotal = Number(order.subtotal) + newFee + Number(order.handling_fee) + tip;
-    const nowIso = new Date().toISOString();
-
-    const updated: OrderDoc = {
-      ...order,
-      delivery_fee: newFee,
-      total_amount: newTotal,
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
-
-    await notificationsRepo.create({
-      user_id: order.customer_id,
-      title: 'Order Delivery Fee Updated',
-      message: `Delivery fee for order #${order.order_number} was adjusted from ₹${order.delivery_fee} to ₹${newFee}. New payable COD amount: ₹${newTotal}.`,
-      type: 'order',
-      order_id: id
-    });
-
-    return updated;
-  },
-
-  async dispatch(id: number, otp: string, expiresAt: Date): Promise<OrderDoc | null> {
-    const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const order = snap.data() as OrderDoc;
-
-    const nowIso = new Date().toISOString();
-    const updated: OrderDoc = {
-      ...order,
-      status: 'dispatched',
-      delivery_otp: otp,
-      otp_expires_at: expiresAt.toISOString(),
-      otp_attempts: 0,
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
-
-    // Customer Notification
-    await notificationsRepo.create({
-      user_id: order.customer_id,
-      title: 'Order Out for Delivery! 🚀',
-      message: `Your order #${order.order_number} is out for delivery with ${order.rider_name || 'our delivery partner'}. Keep ₹${order.total_amount} ready in cash. Share your secure OTP only when you receive your package.`,
-      type: 'order',
-      order_id: id
-    });
-
-    // Rider Notification
-    if (order.rider_id) {
-      await notificationsRepo.create({
-        user_id: order.rider_id,
-        title: 'Order Ready for Pickup & Delivery',
-        message: `Order #${order.order_number} has been dispatched. Pick up package from central warehouse and deliver to ${order.customer_name}. Collect COD: ₹${order.total_amount}.`,
-        type: 'order',
-        order_id: id
-      });
-    }
-
-    return updated;
-  },
-
-  async verifyOtpAndDeliverTransactional(
-    id: number,
-    inputOtp: string,
-    rider: UserDoc,
-    adminUsers: UserDoc[]
-  ): Promise<OrderDoc> {
-    const orderRef = doc(firestoreDb, 'orders', String(id));
-
-    return await runTransaction(firestoreDb, async (tx) => {
-      const snap = await tx.get(orderRef);
-      if (!snap.exists()) throw new Error('Order not found.');
-      const order = snap.data() as OrderDoc;
-
-      if (rider.role === 'rider' && order.rider_id !== rider.id) {
-        throw new Error('This order is not assigned to you.');
-      }
-      if (order.status === 'delivered') {
-        throw new Error('Order has already been delivered and verified.');
-      }
-      if (order.status !== 'dispatched') {
-        throw new Error(`Order must be dispatched before OTP verification. Current status: ${order.status}`);
-      }
-      if ((order.otp_attempts || 0) >= 5) {
-        throw new Error('Maximum OTP verification attempts exceeded. Please contact admin.');
-      }
-
-      if (order.delivery_otp !== inputOtp) {
-        const newAttempts = (order.otp_attempts || 0) + 1;
-        tx.update(orderRef, { otp_attempts: newAttempts });
-        throw new Error('Incorrect Delivery OTP. Please verify with the customer.');
-      }
-
-      const nowIso = new Date().toISOString();
-      const delivered: OrderDoc = {
-        ...order,
-        status: 'delivered',
-        payment_status: 'paid',
-        cod_collected: true,
-        cod_collected_at: nowIso,
-        updated_at: nowIso
-      };
-      tx.set(orderRef, delivered);
-
-      // Customer Notification
-      const cNotifId = Date.now() + 50;
-      tx.set(doc(firestoreDb, 'notifications', String(cNotifId)), {
-        id: cNotifId,
-        user_id: order.customer_id,
-        title: 'Order Delivered! 🛍️',
-        message: `Your order #${order.order_number} has been delivered by ${rider.name}. ₹${order.total_amount} COD received. Thank you for choosing FMP Supermart!`,
-        type: 'order',
-        is_read: false,
-        order_id: id,
-        created_at: nowIso
-      });
-
-      // Admin Notifications
-      for (const adm of adminUsers) {
-        const aNotifId = Date.now() + 60 + adm.id;
-        tx.set(doc(firestoreDb, 'notifications', String(aNotifId)), {
-          id: aNotifId,
-          user_id: adm.id,
-          title: 'Order Delivered & COD Collected ✅',
-          message: `Order #${order.order_number} delivered by ${rider.name}. Collected ₹${order.total_amount} in Cash.`,
-          type: 'order',
-          is_read: false,
-          order_id: id,
-          created_at: nowIso
-        });
-      }
-
-      return delivered;
-    });
-  },
-
-  async reportDeliveryFailure(id: number, reason: string): Promise<OrderDoc | null> {
-    const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const nowIso = new Date().toISOString();
-    const updated = { ...snap.data(), failure_reason: reason, updated_at: nowIso };
-    await setDoc(ref, updated, { merge: true });
-    return updated as OrderDoc;
   }
 };
 
 // ----------------------------------------------------
 // SETTINGS REPOSITORY
 // ----------------------------------------------------
-export interface DeliverySettingsDoc {
-  default_delivery_fee: number;
-  handling_fee: number;
-  min_order_amount: number;
-  delivery_areas: string;
-  warehouse_lat: number;
-  warehouse_lng: number;
-  warehouse_address: string;
-  delivery_pricing_mode: 'slabs' | 'per_km';
-  per_km_rate: number;
-  free_delivery_up_to_km: number;
-  max_delivery_distance_km: number;
-  delivery_slabs: DeliverySlab[];
-  updated_at: string;
-}
-
 export const settingsRepo = {
-  async getDeliverySettings(): Promise<DeliverySettingsDoc> {
-    const ref = doc(firestoreDb, 'settings', 'delivery');
-    const snap = await getDoc(ref);
-    const defaults: DeliverySettingsDoc = {
-      default_delivery_fee: 0,
-      handling_fee: 5,
-      min_order_amount: 0,
-      delivery_areas: JSON.stringify([
-        { pincode: '444105', area: 'Karanja Lad City Center', fee: 0 },
-        { pincode: '444105', area: 'Station Road & APMC', fee: 10 },
-        { pincode: '444105', area: 'Outskirts / Rural Karanja', fee: 30 }
-      ]),
-      warehouse_lat: DEFAULT_WAREHOUSE_LAT,
-      warehouse_lng: DEFAULT_WAREHOUSE_LNG,
-      warehouse_address: DEFAULT_WAREHOUSE_ADDRESS,
-      delivery_pricing_mode: 'slabs',
-      per_km_rate: 8,
-      free_delivery_up_to_km: 0,
-      max_delivery_distance_km: DEFAULT_MAX_DELIVERY_DISTANCE_KM,
-      delivery_slabs: DEFAULT_DELIVERY_SLABS,
-      updated_at: new Date().toISOString()
-    };
-
-    if (!snap.exists()) {
-      await setDoc(ref, defaults);
-      return defaults;
-    }
-
-    const existing = snap.data() as Partial<DeliverySettingsDoc>;
-    const merged: DeliverySettingsDoc = {
-      ...defaults,
-      ...existing,
-      warehouse_lat: Number(existing.warehouse_lat ?? defaults.warehouse_lat),
-      warehouse_lng: Number(existing.warehouse_lng ?? defaults.warehouse_lng),
-      warehouse_address: existing.warehouse_address || defaults.warehouse_address,
-      delivery_pricing_mode: existing.delivery_pricing_mode === 'per_km' ? 'per_km' : 'slabs',
-      per_km_rate: Number(existing.per_km_rate ?? defaults.per_km_rate),
-      free_delivery_up_to_km: Number(existing.free_delivery_up_to_km ?? defaults.free_delivery_up_to_km),
-      max_delivery_distance_km: Number(existing.max_delivery_distance_km ?? defaults.max_delivery_distance_km),
-      delivery_slabs: normalizeDeliverySlabs(existing.delivery_slabs),
-      handling_fee: Number(existing.handling_fee ?? defaults.handling_fee),
-      default_delivery_fee: Number(existing.default_delivery_fee ?? defaults.default_delivery_fee),
-      min_order_amount: Number(existing.min_order_amount ?? 0),
-      delivery_areas: existing.delivery_areas || defaults.delivery_areas,
-      updated_at: existing.updated_at || defaults.updated_at
-    };
-
-    // Persist new schema fields onto Firestore if the existing document predates distance-based config
-    if (existing.warehouse_lat === undefined || !Array.isArray(existing.delivery_slabs)) {
-      await setDoc(ref, merged, { merge: true });
-    }
-
-    return merged;
-  },
-
-  async updateDeliverySettings(data: Partial<DeliverySettingsDoc>): Promise<DeliverySettingsDoc> {
-    const ref = doc(firestoreDb, 'settings', 'delivery');
-    const current = await this.getDeliverySettings();
-    const updated: DeliverySettingsDoc = {
-      ...current,
-      ...data,
-      delivery_slabs: data.delivery_slabs ? normalizeDeliverySlabs(data.delivery_slabs) : current.delivery_slabs,
-      updated_at: new Date().toISOString()
-    };
-    await setDoc(ref, updated);
-    return updated;
-  },
-
   async getPlatformSettings(): Promise<PlatformSettingsDoc> {
     const ref = doc(firestoreDb, 'settings', 'platform_config');
     const snap = await getDoc(ref);
@@ -1912,11 +1761,10 @@ export interface NotificationDoc {
 
 export const notificationsRepo = {
   async listForUser(userId: number): Promise<NotificationDoc[]> {
-    const snap = await getDocs(collection(firestoreDb, 'notifications'));
-    const notifs = snap.docs
+    const q = query(collection(firestoreDb, 'notifications'), where('user_id', '==', userId));
+    const snap = await getDocs(q);
+    return snap.docs
       .map(d => d.data() as NotificationDoc)
-      .filter(n => n.user_id === userId);
-    return notifs
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
       .slice(0, 25);
   },
@@ -1942,8 +1790,9 @@ export const notificationsRepo = {
   },
 
   async markAllRead(userId: number): Promise<boolean> {
-    const snap = await getDocs(collection(firestoreDb, 'notifications'));
-    const userNotifs = snap.docs.filter(d => d.data()?.user_id === userId && !d.data()?.is_read);
+    const q = query(collection(firestoreDb, 'notifications'), where('user_id', '==', userId));
+    const snap = await getDocs(q);
+    const userNotifs = snap.docs.filter(d => !d.data()?.is_read);
     for (const d of userNotifs) {
       await updateDoc(d.ref, { is_read: true });
     }
@@ -1963,10 +1812,10 @@ export interface FavoriteDoc {
 
 export const favoritesRepo = {
   async listForCustomer(customerId: number): Promise<any[]> {
-    const snap = await getDocs(collection(firestoreDb, 'favorites'));
-    const favs = snap.docs
-      .map(d => d.data() as FavoriteDoc)
-      .filter(f => f.customer_id === customerId);
+    const q = query(collection(firestoreDb, 'favorites'), where('customer_id', '==', customerId));
+    const snap = await getDocs(q);
+    const favs = snap.docs.map(d => d.data() as FavoriteDoc);
+    if (favs.length === 0) return [];
 
     const products = await productsRepo.list();
     const prodMap = new Map(products.map(p => [p.id, p]));
@@ -1984,10 +1833,13 @@ export const favoritesRepo = {
   },
 
   async toggle(customerId: number, productId: number): Promise<boolean> {
-    const snap = await getDocs(collection(firestoreDb, 'favorites'));
-    const existing = snap.docs.find(
-      d => d.data()?.customer_id === customerId && d.data()?.product_id === productId
+    const q = query(
+      collection(firestoreDb, 'favorites'),
+      where('customer_id', '==', customerId),
+      where('product_id', '==', productId)
     );
+    const snap = await getDocs(q);
+    const existing = snap.docs[0];
 
     if (existing) {
       await deleteDoc(existing.ref);
@@ -2022,10 +1874,11 @@ export interface ReviewDoc {
 
 export const reviewsRepo = {
   async listForProduct(productId: number): Promise<{ reviews: ReviewDoc[]; stats: { review_count: number; average_rating: number } }> {
-    const snap = await getDocs(collection(firestoreDb, 'reviews'));
+    const q = query(collection(firestoreDb, 'reviews'), where('product_id', '==', productId));
+    const snap = await getDocs(q);
     const reviews = snap.docs
       .map(d => d.data() as ReviewDoc)
-      .filter(r => r.product_id === productId && r.status === 'approved')
+      .filter(r => r.status === 'approved')
       .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
     const count = reviews.length;
@@ -2362,11 +2215,9 @@ export const auditLogsRepo = {
   },
 
   async list(limitCount: number = 50): Promise<any[]> {
-    const snap = await getDocs(collection(firestoreDb, 'audit_logs'));
-    const list = snap.docs.map(d => d.data());
-    return list
-      .sort((a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-      .slice(0, limitCount);
+    const q = query(collection(firestoreDb, 'audit_logs'), orderBy('created_at', 'desc'), limit(limitCount));
+    const snap = await getDocs(q);
+    return snap.docs.map(d => d.data());
   }
 };
 
@@ -2387,19 +2238,28 @@ export const passwordResetsRepo = {
   },
 
   async listPending(): Promise<any[]> {
-    const snap = await getDocs(collection(firestoreDb, 'password_reset_requests'));
-    return snap.docs
-      .map(d => d.data())
-      .sort((a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-      .slice(0, 50);
+    const snap = await getDocs(query(collection(firestoreDb, 'password_reset_requests'), orderBy('created_at', 'desc'), limit(50)));
+    return snap.docs.map(d => d.data());
   },
 
   async resolve(phone: string, requestId?: number): Promise<void> {
-    const snap = await getDocs(collection(firestoreDb, 'password_reset_requests'));
+    if (requestId) {
+      const ref = doc(firestoreDb, 'password_reset_requests', String(requestId));
+      const snap = await getDoc(ref);
+      if (snap.exists()) {
+        await updateDoc(ref, {
+          status: 'resolved',
+          resolved_at: new Date().toISOString()
+        });
+        return;
+      }
+    }
+    const q = query(collection(firestoreDb, 'password_reset_requests'), where('phone', '==', phone));
+    const snap = await getDocs(q);
     const matches = snap.docs.filter(d => {
       const data = d.data();
       if (requestId) return data.id === requestId;
-      return data.phone === phone && data.status === 'pending';
+      return data.status === 'pending';
     });
     for (const d of matches) {
       await updateDoc(d.ref, {
@@ -2461,9 +2321,11 @@ export const addressesRepo = {
 // INITIAL FIRESTORE DATABASE SEEDER (Pure Firestore, Zero Mocks)
 // ----------------------------------------------------
 export async function seedFirestoreIfEmpty(): Promise<void> {
+  const isProduction = process.env.NODE_ENV === 'production';
   const allowDemoSeed =
-    process.env.IS_TEST_SUITE === 'true' ||
-    process.env.ALLOW_INSECURE_SEED_DEFAULTS === 'true';
+    !isProduction &&
+    (process.env.IS_TEST_SUITE === 'true' ||
+      process.env.ALLOW_INSECURE_SEED_DEFAULTS === 'true');
 
   console.log('🌱 Checking Firestore collections for FMP Supermart hyperlocal marketplace...');
 
@@ -2477,7 +2339,9 @@ export async function seedFirestoreIfEmpty(): Promise<void> {
       { id: 4, name: 'Dairy', slug: 'dairy', desc: 'Fresh Milk, Curd, Paneer, Butter & Ghee', order: 4, img: 'https://images.unsplash.com/photo-1628088062854-d1870b4553da?auto=format&fit=crop&w=400&q=80' },
       { id: 5, name: 'Snacks', slug: 'snacks', desc: 'Namkeen, Biscuits & Daily Snacks', order: 5, img: 'https://images.unsplash.com/photo-1621996346565-e3d5d628169e?auto=format&fit=crop&w=400&q=80' },
       { id: 6, name: 'Beverages', slug: 'beverages', desc: 'Tea, Coffee, Juices & Refreshing Drinks', order: 6, img: 'https://images.unsplash.com/photo-1544787219-7f47ccb76574?auto=format&fit=crop&w=400&q=80' },
-      { id: 7, name: 'Household', slug: 'household', desc: 'Detergents, Cleaners & Daily Home Essentials', order: 7, img: 'https://images.unsplash.com/photo-1583947215259-38e31be8751f?auto=format&fit=crop&w=400&q=80' }
+      { id: 7, name: 'Household', slug: 'household', desc: 'Detergents, Cleaners & Daily Home Essentials', order: 7, img: 'https://images.unsplash.com/photo-1583947215259-38e31be8751f?auto=format&fit=crop&w=400&q=80' },
+      { id: 8, name: 'Bakery', slug: 'bakery', desc: 'Fresh Bread, Pav, Buns, Rusk & Cakes', order: 8, img: 'https://images.unsplash.com/photo-1509440159596-0249088772ff?auto=format&fit=crop&w=400&q=80' },
+      { id: 9, name: 'Personal Care', slug: 'personal-care', desc: 'Soaps, Shampoos, Oral & Skin Care', order: 9, img: 'https://images.unsplash.com/photo-1556228720-195a672e8a03?auto=format&fit=crop&w=400&q=80' }
     ];
 
     for (const c of categoriesData) {
@@ -2497,60 +2361,80 @@ export async function seedFirestoreIfEmpty(): Promise<void> {
 
   await settingsRepo.getPlatformSettings();
 
-  // 2. Demo / automated test accounts are ONLY seeded when explicitly opted-in (never in normal production)
-  if (allowDemoSeed) {
-    const adminCheck = await usersRepo.findByPhoneAndRole('9876543210', 'admin');
-    if (!adminCheck) {
-      const adminHash = await bcrypt.hash('AdminPassword@123', 10);
+  // 2. Secure initial admin provisioning (only if no admin exists for primary phone and INITIAL_ADMIN_PASSWORD is set; never resets existing admins)
+  const rawAdminPhone = String(process.env.INITIAL_ADMIN_PHONE || '9699925206').replace(/\D/g, '').slice(-10);
+  const initialAdminPhone = rawAdminPhone.length === 10 ? rawAdminPhone : '9699925206';
+  const existingPrimaryAdmin = await usersRepo.findByPhoneAndRole(initialAdminPhone, 'admin');
+  if (!existingPrimaryAdmin) {
+    const initialAdminPassword = (process.env.INITIAL_ADMIN_PASSWORD || '').trim();
+    const looksWeakOrDefault =
+      initialAdminPassword.length < 12 ||
+      !/[A-Z]/.test(initialAdminPassword) ||
+      !/[a-z]/.test(initialAdminPassword) ||
+      !/\d/.test(initialAdminPassword) ||
+      /(test@|adminpassword|customerpassword|changeme|password|123456)/i.test(initialAdminPassword);
+    if (!looksWeakOrDefault) {
+      const primaryAdminHash = await bcrypt.hash(initialAdminPassword, 12);
       await usersRepo.create({
-        phone: '9876543210',
-        name: 'FMP Supermart Admin',
-        email: 'admin@fmpsupermart.in',
-        role: 'admin',
-        password_hash: adminHash,
-        address: 'FMP Supermart Platform Office',
-        landmark: 'Karanja Lad',
-        city: 'Karanja Lad',
-        pincode: '444105',
-        is_active: true,
-        created_at: new Date().toISOString()
-      });
-    }
-
-    const customerCheck = await usersRepo.findByPhoneAndRole('9123456780', 'customer');
-    if (!customerCheck) {
-      const customerHash = await bcrypt.hash('CustomerPassword@123', 10);
-      await usersRepo.create({
-        phone: '9123456780',
-        name: 'Rahul Deshmukh',
-        email: 'rahul.karanja@gmail.com',
-        role: 'customer',
-        password_hash: customerHash,
-        address: 'Plot 14, Anand Nagar, Guru Mandir Marg',
-        landmark: 'Near Guru Mandir',
-        city: 'Karanja Lad',
-        pincode: '444105',
-        is_active: true,
-        created_at: new Date().toISOString()
-      });
-    }
-
-    const primaryAdmin = await usersRepo.findByPhoneAndRole('9699925206', 'admin');
-    if (!primaryAdmin) {
-      const primaryAdminHash = await bcrypt.hash('test@12345', 10);
-      await usersRepo.create({
-        phone: '9699925206',
+        phone: initialAdminPhone,
         name: 'FMP Supermart Admin',
         email: 'admin@fmpsupermart.in',
         role: 'admin',
         password_hash: primaryAdminHash,
-        address: 'Karanja Lad',
-        landmark: 'Maharashtra',
-        city: 'Karanja Lad',
-        pincode: '444105',
+        address: 'FMP Supermart Platform Office',
+        landmark: 'India',
+        city: '',
+        pincode: '',
         is_active: true,
         created_at: new Date().toISOString()
       });
+    } else if (isProduction) {
+      console.warn('⚠️ Primary admin account missing and INITIAL_ADMIN_PASSWORD (min 12 strong chars) not configured.');
+    }
+  }
+
+  // 3. Non-production automated test / local dev seeding (strictly blocked when NODE_ENV === 'production', zero hardcoded passwords)
+  if (allowDemoSeed) {
+    const testAdminPassword = (process.env.TEST_ADMIN_PASSWORD || '').trim();
+    if (testAdminPassword.length >= 8) {
+      const adminCheck = await usersRepo.findByPhoneAndRole('9876543210', 'admin');
+      if (!adminCheck) {
+        const adminHash = await bcrypt.hash(testAdminPassword, 10);
+        await usersRepo.create({
+          phone: '9876543210',
+          name: 'FMP Supermart Test Admin',
+          email: 'admin@fmpsupermart.in',
+          role: 'admin',
+          password_hash: adminHash,
+          address: 'FMP Supermart Test Office',
+          landmark: 'India',
+          city: '',
+          pincode: '',
+          is_active: true,
+          created_at: new Date().toISOString()
+        });
+      }
+    }
+
+    const testCustomerPassword = (process.env.TEST_CUSTOMER_PASSWORD || '').trim();
+    if (testCustomerPassword.length >= 8) {
+      const customerCheck = await usersRepo.findByPhoneAndRole('9123456780', 'customer');
+      if (!customerCheck) {
+        const customerHash = await bcrypt.hash(testCustomerPassword, 10);
+        await usersRepo.create({
+          phone: '9123456780',
+          name: 'Test Customer',
+          email: 'customer.test@fmpsupermart.in',
+          role: 'customer',
+          password_hash: customerHash,
+          address: 'Test Marketplace Address',
+          landmark: 'India',
+          city: '',
+          pincode: '',
+          is_active: true,
+          created_at: new Date().toISOString()
+        });
+      }
     }
   }
 

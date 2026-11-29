@@ -47,6 +47,7 @@ import {
   AuditLogEntry
 } from '../types.ts';
 import { api } from '../services/api.ts';
+import { matchesProductSearch } from '../shared/productSearch.ts';
 
 interface AdminDashboardProps {
   currentUser?: User | null;
@@ -168,6 +169,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [productStoreFilter, setProductStoreFilter] = useState<string>('all');
   const [productAvailabilityFilter, setProductAvailabilityFilter] = useState<'all' | 'available' | 'unavailable'>('all');
   const [moderatingProductId, setModeratingProductId] = useState<number | null>(null);
+  const [brokenImages, setBrokenImages] = useState<Record<string, boolean>>({});
 
   // Load all admin data
   const loadAdminData = async () => {
@@ -1733,13 +1735,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 if (productAvailabilityFilter === 'unavailable' && isAvail) return false;
                 if (productStoreFilter !== 'all' && String(prod.store_id ?? '') !== productStoreFilter) return false;
                 if (productSearch.trim()) {
-                  const q = productSearch.toLowerCase();
-                  return (
-                    prod.name.toLowerCase().includes(q) ||
-                    (prod.brand || '').toLowerCase().includes(q) ||
-                    (prod.store_name || '').toLowerCase().includes(q) ||
-                    (prod.category_name || '').toLowerCase().includes(q)
-                  );
+                  return matchesProductSearch(prod, productSearch, { includeStoreName: true });
                 }
                 return true;
               });
@@ -1757,17 +1753,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {filteredAdminProducts.map(prod => {
                     const isAvail = prod.is_active !== false && Number(prod.stock) > 0;
                     const busy = moderatingProductId === prod.id;
+                    const imgCacheKey = `prod-${prod.id}-${prod.image_url || ''}`;
                     return (
                       <div key={prod.id} className="bg-white rounded-2xl border border-gray-200 p-3.5 flex gap-3 shadow-xs min-w-0">
                         <div className="w-16 h-16 rounded-xl bg-gray-100 border border-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
-                          {prod.image_url ? (
+                          {prod.image_url && !brokenImages[imgCacheKey] ? (
                             <img
                               src={prod.image_url}
                               alt={prod.name}
+                              referrerPolicy="no-referrer"
                               className="w-full h-full object-cover"
-                              onError={e => {
-                                (e.currentTarget as HTMLImageElement).style.display = 'none';
-                              }}
+                              onError={() => setBrokenImages(prev => ({ ...prev, [imgCacheKey]: true }))}
                             />
                           ) : (
                             <Package className="w-6 h-6 text-gray-400" />
@@ -2670,17 +2666,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="p-3 bg-gray-50 rounded-xl text-gray-400 text-center">No products listed by this store yet.</div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
-                  {storeDetailModal.products.map(p => (
-                    <div key={p.id} className="p-2.5 bg-white border border-gray-200 rounded-xl flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-bold text-gray-900 truncate">{p.name}</div>
-                        <div className="text-[10px] text-gray-500">
-                          {p.brand ? `${p.brand} • ` : ''}{p.unit} • Stock: {p.stock}
+                  {storeDetailModal.products.map(p => {
+                    const modalImgKey = `store-prod-${p.id}-${p.image_url || ''}`;
+                    return (
+                      <div key={p.id} className="p-2.5 bg-white border border-gray-200 rounded-xl flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-9 h-9 rounded-lg bg-gray-100 border border-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
+                            {p.image_url && !brokenImages[modalImgKey] ? (
+                              <img
+                                src={p.image_url}
+                                alt={p.name}
+                                referrerPolicy="no-referrer"
+                                onError={() => setBrokenImages(prev => ({ ...prev, [modalImgKey]: true }))}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : (
+                              <Package className="w-4 h-4 text-gray-400" />
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="font-bold text-gray-900 truncate">{p.name}</div>
+                            <div className="text-[10px] text-gray-500">
+                              {p.brand ? `${p.brand} • ` : ''}{p.unit} • Stock: {p.stock}
+                            </div>
+                          </div>
                         </div>
+                        <span className="font-black text-emerald-700 shrink-0">₹{p.price}</span>
                       </div>
-                      <span className="font-black text-emerald-700 shrink-0">₹{p.price}</span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

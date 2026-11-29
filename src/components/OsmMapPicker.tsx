@@ -4,13 +4,17 @@ import 'leaflet/dist/leaflet.css';
 import { Crosshair, MapPin, Search, Loader2, X, AlertCircle, Navigation, RefreshCw, ShieldAlert } from 'lucide-react';
 import { api } from '../services/api.ts';
 import { OsmLocationSuggestion } from '../types.ts';
+import { isValidCoordClient, formatDistanceLabel } from '../shared/locationFormat.ts';
 
 interface OsmMapPickerChangeMeta {
   landmark?: string;
+  locality?: string;
+  village?: string;
   city?: string;
   district?: string;
   state?: string;
   postcode?: string;
+  accuracyMeters?: number;
   source?: 'search' | 'pin' | 'gps';
 }
 
@@ -124,7 +128,7 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
   onChange,
   warehouseLat,
   warehouseLng,
-  warehouseLabel = 'Central Warehouse',
+  warehouseLabel = 'Store Pin',
   pinLabel = 'Delivery Pin',
   pinColor = 'emerald',
   heightClass = 'h-56',
@@ -167,7 +171,15 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
     source: 'search' | 'pin' | 'gps',
     fallbackAddress?: string,
     fallbackLandmark?: string,
-    fallbackPlaceMeta?: { city?: string; district?: string; state?: string; postcode?: string }
+    fallbackPlaceMeta?: {
+      locality?: string;
+      village?: string;
+      city?: string;
+      district?: string;
+      state?: string;
+      postcode?: string;
+    },
+    accuracyMeters?: number
   ) => {
     const cleanLat = Number(targetLat.toFixed(6));
     const cleanLng = Number(targetLng.toFixed(6));
@@ -181,13 +193,16 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
     setSearchError(null);
     setGpsError(null);
 
-    // Notify parent immediately so coordinates update & OSRM road distance + fee sync right away
+    // Notify parent immediately so coordinates update & store distance / delivery fee sync right away
     onChangeRef.current(cleanLat, cleanLng, fallbackAddress, {
       landmark: fallbackLandmark,
+      locality: fallbackPlaceMeta?.locality,
+      village: fallbackPlaceMeta?.village,
       city: fallbackPlaceMeta?.city,
       district: fallbackPlaceMeta?.district,
       state: fallbackPlaceMeta?.state,
       postcode: fallbackPlaceMeta?.postcode,
+      accuracyMeters,
       source
     });
 
@@ -198,6 +213,8 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
         ? `GPS locked (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}) • Fetching street address...`
         : 'Fetching address details for selected pin...'
     );
+
+    const isApproximateGps = source === 'gps' && typeof accuracyMeters === 'number' && accuracyMeters > 1500;
 
     try {
       const rev = await api.reverseGeocodeLocation(cleanLat, cleanLng);
@@ -212,29 +229,53 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
           : revAddress || fallbackAddress || `${cleanLat.toFixed(5)}, ${cleanLng.toFixed(5)}, India`;
 
       const finalLandmark = (fallbackLandmark || revLandmark || '').trim() || undefined;
+      const preferFallback = source === 'search';
 
       onChangeRef.current(cleanLat, cleanLng, finalAddress, {
         landmark: finalLandmark,
-        city: (rev?.city || fallbackPlaceMeta?.city || '').trim() || undefined,
-        district: (rev?.district || fallbackPlaceMeta?.district || '').trim() || undefined,
-        state: (rev?.state || fallbackPlaceMeta?.state || '').trim() || undefined,
-        postcode: (rev?.postcode || fallbackPlaceMeta?.postcode || '').trim() || undefined,
+        locality: ((preferFallback ? fallbackPlaceMeta?.locality : rev?.locality) || (preferFallback ? rev?.locality : fallbackPlaceMeta?.locality) || '').trim() || undefined,
+        village: ((preferFallback ? fallbackPlaceMeta?.village : rev?.village) || (preferFallback ? rev?.village : fallbackPlaceMeta?.village) || '').trim() || undefined,
+        city: ((preferFallback ? fallbackPlaceMeta?.city : rev?.city) || (preferFallback ? rev?.city : fallbackPlaceMeta?.city) || '').trim() || undefined,
+        district: ((preferFallback ? fallbackPlaceMeta?.district : rev?.district) || (preferFallback ? rev?.district : fallbackPlaceMeta?.district) || '').trim() || undefined,
+        state: ((preferFallback ? fallbackPlaceMeta?.state : rev?.state) || (preferFallback ? rev?.state : fallbackPlaceMeta?.state) || '').trim() || undefined,
+        postcode: ((preferFallback ? fallbackPlaceMeta?.postcode : rev?.postcode) || (preferFallback ? rev?.postcode : fallbackPlaceMeta?.postcode) || '').trim() || undefined,
+        accuracyMeters,
         source
       });
 
       const shortSummary = finalAddress.split(',').slice(0, 2).join(', ');
-      setStatusNote(
-        source === 'gps'
-          ? `GPS Location Pinned: ${shortSummary}`
-          : `Pinned: ${shortSummary}`
-      );
+      if (rev?.network_error) {
+        setStatusNote(
+          source === 'gps' && isApproximateGps && accuracyMeters
+            ? `Approximate GPS pinned (±${(accuracyMeters / 1000).toFixed(1)} km); geocoder unreachable right now.`
+            : 'Pinned coordinates saved (address lookup unreachable right now — enter address manually if needed).'
+        );
+      } else if (source === 'gps') {
+        if (isApproximateGps && accuracyMeters) {
+          setStatusNote(
+            `Approximate GPS (±${(accuracyMeters / 1000).toFixed(1)} km): ${shortSummary} — verify street or drag pin.`
+          );
+        } else if (typeof accuracyMeters === 'number') {
+          setStatusNote(`GPS Location Pinned (±${Math.round(accuracyMeters)} m): ${shortSummary}`);
+        } else {
+          setStatusNote(`GPS Location Pinned: ${shortSummary}`);
+        }
+      } else {
+        setStatusNote(`Pinned: ${shortSummary}`);
+      }
     } catch {
       if (seq !== reverseSeqRef.current) return;
-      setStatusNote(
-        fallbackAddress
-          ? `Pinned: ${fallbackAddress.split(',').slice(0, 2).join(', ')}`
-          : `Pinned coordinates (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)})`
-      );
+      if (isApproximateGps && accuracyMeters) {
+        setStatusNote(
+          `Approximate GPS (±${(accuracyMeters / 1000).toFixed(1)} km) at ${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)} — verify or drag pin.`
+        );
+      } else {
+        setStatusNote(
+          fallbackAddress
+            ? `Pinned: ${fallbackAddress.split(',').slice(0, 2).join(', ')}`
+            : `Pinned coordinates (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)})`
+        );
+      }
     } finally {
       if (seq === reverseSeqRef.current) {
         setReversingAddress(false);
@@ -460,8 +501,17 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
 
     const onSuccess = (pos: GeolocationPosition) => {
       setLocating(false);
+      if (!isValidCoordClient(pos?.coords?.latitude, pos?.coords?.longitude)) {
+        setStatusNote(null);
+        setGpsError(buildGpsErrorState(null));
+        return;
+      }
       setGpsError(null);
-      resolveCoordinates(pos.coords.latitude, pos.coords.longitude, 'gps');
+      const accuracyMeters =
+        typeof pos.coords.accuracy === 'number' && Number.isFinite(pos.coords.accuracy) && pos.coords.accuracy > 0
+          ? Math.round(pos.coords.accuracy)
+          : undefined;
+      resolveCoordinates(pos.coords.latitude, pos.coords.longitude, 'gps', undefined, undefined, undefined, accuracyMeters);
     };
 
     const onFailure = (err: GeolocationPositionError, allowCoarseRetry: boolean) => {
@@ -515,6 +565,8 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
       item.display_name,
       item.landmark || item.title,
       {
+        locality: item.locality,
+        village: item.village,
         city: item.city,
         district: item.district,
         state: item.state,
@@ -592,6 +644,9 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
             {locating ? <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" /> : <Crosshair className="w-3.5 h-3.5 shrink-0" />}
             <span>{locating ? 'Detecting Current Location...' : 'Use My Current Location'}</span>
           </button>
+          <p className="text-[10px] text-gray-500 px-1">
+            GPS is optional and only requested when tapped. Or search any Indian city, village, locality, or 6-digit PIN above.
+          </p>
 
           {/* Search Suggestions Dropdown */}
           {showDropdown && (searching || searchResults.length > 0 || (hasSearched && !searchError)) && (
@@ -627,11 +682,14 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
                       <div className="text-[10px] text-gray-500 line-clamp-1 mt-0.5">{item.subtitle}</div>
                     </div>
                   </div>
-                  {typeof item.distance_km === 'number' && Number.isFinite(item.distance_km) && (
-                    <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0">
-                      {item.distance_km} km
-                    </span>
-                  )}
+                  {(() => {
+                    const distLabel = formatDistanceLabel(item.distance_km);
+                    return distLabel ? (
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded shrink-0">
+                        {distLabel}
+                      </span>
+                    ) : null;
+                  })()}
                 </button>
               ))}
 

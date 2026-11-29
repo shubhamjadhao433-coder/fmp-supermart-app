@@ -2992,6 +2992,1002 @@ async function main() {
       assert.ok(!htmlContent.includes('Karanja Lad'), 'index.html must be pan-India without Karanja Lad hardcodes');
     });
 
+    // 55. PHASE 1 SECURITY, AUTHENTICATION, RBAC & PRODUCTION SEED ISOLATION CHECKS
+    await test('Phase 1 Security: RBAC, HS256 JWT pinning, retired rider lock, admin reset protection & production seed isolation', async () => {
+      const { generateToken } = await import('../server/auth.ts');
+      const fs = await import('fs');
+      const path = await import('path');
+
+      // 1. Unauthenticated, malformed, and alg:none JWTs rejected with 401
+      const unauthMe = await fetch(`${baseUrl}/api/auth/me`);
+      assert.strictEqual(unauthMe.status, 401, 'Unauthenticated /api/auth/me must return 401');
+
+      const malformedMe = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: 'Bearer not.a.jwt' }
+      });
+      assert.strictEqual(malformedMe.status, 401, 'Malformed JWT must return 401');
+
+      const algNoneHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+      const algNonePayload = Buffer.from(JSON.stringify({ id: 1, role: 'admin', iat: Math.floor(Date.now() / 1000) })).toString('base64url');
+      const algNoneRes = await fetch(`${baseUrl}/api/admin/stats`, {
+        headers: { Authorization: `Bearer ${algNoneHeader}.${algNonePayload}.` }
+      });
+      assert.strictEqual(algNoneRes.status, 401, 'alg:none unsigned JWT must return 401');
+
+      // 2. Customer and Store Owner cannot access Admin endpoints (403)
+      for (const nonAdminTok of [testCustomerToken, seedStoreOwnerToken]) {
+        const admCustRes = await fetch(`${baseUrl}/api/admin/customers`, {
+          headers: { Authorization: `Bearer ${nonAdminTok}` }
+        });
+        assert.strictEqual(admCustRes.status, 403, 'Non-admin must receive 403 on /api/admin/customers');
+
+        const admResetRes = await fetch(`${baseUrl}/api/admin/reset-user-password`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${nonAdminTok}` },
+          body: JSON.stringify({ phone: '9000000001', new_password: 'NewUserPass@123' })
+        });
+        assert.strictEqual(admResetRes.status, 403, 'Non-admin must receive 403 on /api/admin/reset-user-password');
+      }
+
+      // 3. Admin password reset endpoint must never overwrite admin accounts (including 9699925206)
+      const primaryAdminBefore = await usersRepo.findByPhoneAndRole('9699925206', 'admin');
+      assert.ok(primaryAdminBefore && primaryAdminBefore.is_active !== false, 'Primary admin 9699925206 must exist and be active');
+
+      const resetAdminAttempt = await fetch(`${baseUrl}/api/admin/reset-user-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ phone: '9699925206', new_password: 'OverwriteAttempt@999' })
+      });
+      assert.strictEqual(resetAdminAttempt.status, 403, 'Resetting admin account password via support endpoint must return 403');
+      const primaryAdminAfter = await usersRepo.findByPhoneAndRole('9699925206', 'admin');
+      assert.strictEqual(
+        primaryAdminAfter?.password_hash,
+        primaryAdminBefore.password_hash,
+        'Primary admin 9699925206 password_hash must never be altered'
+      );
+
+      // 4. Retired rider account tokens are rejected with 403 even if a legacy record exists in Firestore
+      const legacyRider = await usersRepo.findByPhoneAndRole('9699925206', 'rider');
+      if (legacyRider) {
+        const riderToken = generateToken({
+          id: legacyRider.id,
+          phone: legacyRider.phone,
+          name: legacyRider.name,
+          role: 'rider'
+        });
+        const riderMe = await fetch(`${baseUrl}/api/auth/me`, {
+          headers: { Authorization: `Bearer ${riderToken}` }
+        });
+        assert.strictEqual(riderMe.status, 403, 'Retired rider JWT must be rejected on /api/auth/me');
+
+        const riderOrders = await fetch(`${baseUrl}/api/orders`, {
+          headers: { Authorization: `Bearer ${riderToken}` }
+        });
+        assert.strictEqual(riderOrders.status, 403, 'Retired rider JWT must be rejected on /api/orders');
+      }
+
+      // 5. Cross-customer and cross-store order isolation (403)
+      const custOrdersRes = await fetch(`${baseUrl}/api/orders`, {
+        headers: { Authorization: `Bearer ${testCustomerToken}` }
+      });
+      assert.strictEqual(custOrdersRes.status, 200);
+      const custOrders = await custOrdersRes.json();
+      if (Array.isArray(custOrders) && custOrders.length > 0) {
+        const targetOrderId = custOrders[0].id;
+        // Other customer cannot view or cancel another customer's order
+        const otherPhone = `9875${Math.floor(100000 + Math.random() * 900000)}`;
+        const otherReg = await fetch(`${baseUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: otherPhone, name: 'Isolation Check', password: 'OtherPass@123' })
+        });
+        assert.strictEqual(otherReg.status, 201);
+        const otherToken = (await otherReg.json()).token;
+
+        const crossCustGet = await fetch(`${baseUrl}/api/orders/${targetOrderId}`, {
+          headers: { Authorization: `Bearer ${otherToken}` }
+        });
+        assert.strictEqual(crossCustGet.status, 403, 'Customer must not view another customer order');
+
+        const crossCustCancel = await fetch(`${baseUrl}/api/orders/${targetOrderId}/cancel`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${otherToken}` },
+          body: JSON.stringify({ reason: 'Unauthorized attempt' })
+        });
+        assert.strictEqual(crossCustCancel.status, 403, 'Customer must not cancel another customer order');
+
+        // Store owner from another store cannot view orders belonging to seedStoreId
+        const crossStoreGet = await fetch(`${baseUrl}/api/orders/${targetOrderId}`, {
+          headers: { Authorization: `Bearer ${panIndiaStoreOwnerToken}` }
+        });
+        assert.strictEqual(crossStoreGet.status, 403, 'Store owner must not view another store order');
+      }
+
+      // 6. password_hash must never be returned in auth or admin customer API responses
+      const meData = await (await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${adminToken}` }
+      })).json();
+      assert.strictEqual(meData.password_hash, undefined, '/api/auth/me must never expose password_hash');
+
+      const custListData = await (await fetch(`${baseUrl}/api/admin/customers`, {
+        headers: { Authorization: `Bearer ${adminToken}` }
+      })).json();
+      assert.ok(Array.isArray(custListData), '/api/admin/customers must return an array');
+      for (const u of custListData) {
+        assert.strictEqual(u.password_hash, undefined, '/api/admin/customers must strip password_hash');
+      }
+
+      // 7. No hardcoded passwords in src/server/firestoreDb.ts & production seeding stays strictly disabled
+      const dbSource = fs.readFileSync(path.resolve(process.cwd(), 'src/server/firestoreDb.ts'), 'utf-8');
+      for (const forbidden of ['test@12345', 'AdminPassword@123', 'CustomerPassword@123']) {
+        assert.ok(!dbSource.includes(forbidden), `src/server/firestoreDb.ts must not contain hardcoded password ${forbidden}`);
+      }
+
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevAllowSeed = process.env.ALLOW_INSECURE_SEED_DEFAULTS;
+      try {
+        process.env.NODE_ENV = 'production';
+        process.env.ALLOW_INSECURE_SEED_DEFAULTS = 'true';
+        await seedFirestoreIfEmpty();
+        const postProdAdmin = await usersRepo.findByPhoneAndRole('9699925206', 'admin');
+        assert.strictEqual(
+          postProdAdmin?.password_hash,
+          primaryAdminBefore.password_hash,
+          'Production seedFirestoreIfEmpty must never mutate existing primary admin'
+        );
+      } finally {
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+        if (prevAllowSeed === undefined) delete process.env.ALLOW_INSECURE_SEED_DEFAULTS;
+        else process.env.ALLOW_INSECURE_SEED_DEFAULTS = prevAllowSeed;
+      }
+    });
+
+    // 56. PHASE 2: PAN-INDIA LOCATION SYSTEM, NEARBY DISCOVERY, SCHEDULE STATUS & RADIUS ENFORCEMENT
+    await test('Phase 2: Pan-India Location Fields, Distance/Radius Flags, Schedule Status & Zero Karanja Hardcodes', async () => {
+      const fs = await import('fs');
+      const path = await import('path');
+
+      let phase2StoreId = 0;
+      let phase2OwnerToken = '';
+      let phase2ProdId = 0;
+      try {
+        // 1. Register store with full pan-India administrative hierarchy (locality, village, city, district, state, pincode)
+        const storePhone = `9876${Math.floor(100000 + Math.random() * 900000)}`;
+        const regRes = await fetch(`${baseUrl}/api/stores/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            owner_name: 'Ananya Verma',
+            phone: storePhone,
+            password: 'StorePass@123',
+            store_name: 'Sohna Village Fresh Kirana',
+            address: 'Main Bazaar Road, Badshahpur',
+            locality: 'Sector 68',
+            village: 'Badshahpur',
+            city: 'Gurugram',
+            district: 'Gurugram',
+            state: 'Haryana',
+            pincode: '122101',
+            lat: 28.3974,
+            lng: 77.0528,
+            opening_hours: '08:00 AM - 09:00 PM',
+            service_type: 'both',
+            delivery_radius_km: 3,
+            delivery_fee: 15,
+            min_order_amount: 0
+          })
+        });
+        assert.strictEqual(regRes.status, 201, 'Pan-India rural/town store registration must succeed');
+        const regData = await regRes.json();
+        phase2StoreId = regData.store.id;
+        phase2OwnerToken = regData.token;
+        assert.strictEqual(regData.store.locality, 'Sector 68');
+        assert.strictEqual(regData.store.village, 'Badshahpur');
+        assert.strictEqual(regData.store.district, 'Gurugram');
+        assert.strictEqual(regData.store.state, 'Haryana');
+        assert.strictEqual(regData.store.pincode, '122101');
+
+        const approveRes = await fetch(`${baseUrl}/api/admin/stores/${phase2StoreId}/approval`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ approval_status: 'approved' })
+        });
+        assert.strictEqual(approveRes.status, 200);
+
+        const addProdRes = await fetch(`${baseUrl}/api/store-owner/products`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${phase2OwnerToken}` },
+          body: JSON.stringify({
+            category_id: 1,
+            name: 'Desi Arhar Dal',
+            unit: '1 kg',
+            price: 140,
+            mrp: 160,
+            stock: 10
+          })
+        });
+        assert.strictEqual(addProdRes.status, 201);
+        phase2ProdId = (await addProdRes.json()).id;
+
+        // 2. Query /api/stores/nearby by locality, village, and pincode filters
+        for (const qs of ['locality=Sector%2068', 'village=Badshahpur', 'pincode=122101']) {
+          const filterRes = await fetch(`${baseUrl}/api/stores/nearby?${qs}`);
+          assert.strictEqual(filterRes.status, 200);
+          const list = await filterRes.json();
+          assert.ok(list.some((s: any) => s.id === phase2StoreId), `Filter ${qs} must match pan-India store`);
+        }
+
+        // 3. Within radius (~0.25 km) vs Outside radius (~18 km) availability flags
+        const nearRes = await fetch(`${baseUrl}/api/stores/${phase2StoreId}?lat=28.3994&lng=77.0535`);
+        assert.strictEqual(nearRes.status, 200);
+        const nearStore = await nearRes.json();
+        assert.ok(typeof nearStore.distance_km === 'number' && nearStore.distance_km > 0 && nearStore.distance_km < 1);
+        assert.strictEqual(nearStore.within_delivery_radius, true);
+        assert.strictEqual(nearStore.delivery_available, true);
+        assert.strictEqual(nearStore.pickup_available, true);
+
+        const farRes = await fetch(`${baseUrl}/api/stores/${phase2StoreId}?lat=28.5500&lng=77.1200`);
+        assert.strictEqual(farRes.status, 200);
+        const farStore = await farRes.json();
+        assert.ok(typeof farStore.distance_km === 'number' && farStore.distance_km > 3);
+        assert.strictEqual(farStore.within_delivery_radius, false);
+        assert.strictEqual(farStore.delivery_available, false);
+        assert.strictEqual(farStore.pickup_available, true);
+
+        // 4. Delivery quote and order placement enforce radius on Home Delivery
+        const farQuoteRes = await fetch(`${baseUrl}/api/stores/${phase2StoreId}/delivery-quote`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customer_lat: 28.55, customer_lng: 77.12 })
+        });
+        assert.strictEqual(farQuoteRes.status, 200);
+        const farQuote = await farQuoteRes.json();
+        assert.strictEqual(farQuote.deliverable, false, 'Out-of-radius delivery quote must return deliverable=false');
+
+        const farOrderRes = await fetch(`${baseUrl}/api/orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testCustomerToken}` },
+          body: JSON.stringify({
+            store_id: phase2StoreId,
+            fulfillment_type: 'delivery',
+            payment_mode: 'COD',
+            items: [{ product_id: phase2ProdId, quantity: 1 }],
+            delivery_address: 'Far Sector 18, Gurugram',
+            customer_lat: 28.55,
+            customer_lng: 77.12
+          })
+        });
+        assert.strictEqual(farOrderRes.status, 400, 'Home Delivery order beyond delivery_radius_km must return 400');
+
+        // 5. Operating schedule: weekly closed day sets schedule_is_open=false even when is_open=true
+        const istWeekday = new Intl.DateTimeFormat('en-US', {
+          timeZone: 'Asia/Kolkata',
+          weekday: 'short'
+        })
+          .format(new Date())
+          .slice(0, 3);
+
+        const schedUpdateRes = await fetch(`${baseUrl}/api/store-owner/my-store`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${phase2OwnerToken}` },
+          body: JSON.stringify({
+            weekly_closed_days: [istWeekday],
+            opening_time: '08:00',
+            closing_time: '21:00',
+            is_open: true
+          })
+        });
+        assert.strictEqual(schedUpdateRes.status, 200);
+
+        const closedByScheduleRes = await fetch(`${baseUrl}/api/stores/${phase2StoreId}`);
+        assert.strictEqual(closedByScheduleRes.status, 200);
+        const closedBySchedule = await closedByScheduleRes.json();
+        assert.strictEqual(closedBySchedule.is_open, true);
+        assert.strictEqual(closedBySchedule.schedule_is_open, false, 'Today listed in weekly_closed_days must mark schedule_is_open=false');
+        assert.ok(
+          String(closedBySchedule.schedule_note || '').includes('Weekly holiday'),
+          'schedule_note must explain weekly holiday closure'
+        );
+
+        // Store owner cannot escalate approval_status via profile update
+        const hijackRes = await fetch(`${baseUrl}/api/store-owner/my-store`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${phase2OwnerToken}` },
+          body: JSON.stringify({ approval_status: 'rejected' })
+        });
+        assert.strictEqual(hijackRes.status, 403, 'Store owner must not alter approval_status');
+
+        // 6. Verify frontend source files contain zero Karanja Lad / 444105 hardcodes
+        const frontendFiles = [
+          'index.html',
+          'src/components/CustomerApp.tsx',
+          'src/components/AuthModal.tsx',
+          'src/components/OsmMapPicker.tsx',
+          'src/components/StoreOwnerDashboard.tsx'
+        ];
+        for (const relPath of frontendFiles) {
+          const content = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf-8');
+          assert.ok(!/karanja\s*lad/i.test(content), `${relPath} must not hardcode Karanja Lad`);
+          assert.ok(!content.includes('444105'), `${relPath} must not hardcode pincode 444105`);
+        }
+      } finally {
+        if (phase2StoreId) {
+          await storesRepo.update(phase2StoreId, { is_active: false }).catch(() => {});
+        }
+      }
+    });
+
+    // 57. PHASE 3: PRODUCT CATALOGUE, IMAGE UPLOAD/DEDUP, SEARCH NORMALIZATION/SYNONYMS/TYPOS, CATEGORIES & INVENTORY ATOMICITY
+    await test('Phase 3: Product CRUD, Image Dedup, Store Isolation, Pan-Indian Search, Categories & Stock Concurrency', async () => {
+      const { matchesProductSearch, matchesStoreSearch } = await import('../shared/productSearch.ts');
+
+      // Direct shared search engine assertions (synonyms, normalization, 1-typo tolerance, zero false positives)
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Toor Dal', brand: 'Farm', category_name: 'Staples' }, '  toor   dal '),
+        true,
+        'Extra whitespace and case should normalize'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Toor Dal', category_name: 'Staples' }, 'daal'),
+        true,
+        'Transliteration synonym daal -> dal must match'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Whole Wheat Atta', category_name: 'Flour' }, 'aata'),
+        true,
+        'Transliteration synonym aata -> atta must match'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Fresh Buffalo Milk', category_name: 'Dairy' }, 'doodh'),
+        true,
+        'Hindi synonym doodh -> milk must match'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Desi Tomato', category_name: 'Vegetables' }, 'tommato'),
+        true,
+        '1-typo tolerance must match tommato -> tomato'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Basmati Rice', category_name: 'Grains' }, 'chawal'),
+        true,
+        'Synonym chawal -> rice must match'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Red Potato', category_name: 'Vegetables' }, 'aloo'),
+        true,
+        'Synonym aloo -> potato must match'
+      );
+      assert.strictEqual(
+        matchesProductSearch({ name: 'Red Onion', category_name: 'Vegetables' }, 'xyzqwertynomatch'),
+        false,
+        'Unrelated search must return false'
+      );
+      assert.strictEqual(
+        matchesStoreSearch({ name: 'Apna Kirana', city: 'Indore' }, 'paner', ['malai paneer']),
+        true,
+        'Store search must match 1-typo product term on store'
+      );
+
+      let storeAId = 0;
+      let storeBId = 0;
+      let ownerAToken = '';
+      let ownerBToken = '';
+      const createdProdIds: number[] = [];
+
+      try {
+        // Register & approve Store A and Store B
+        const phoneA = `9877${Math.floor(100000 + Math.random() * 900000)}`;
+        const phoneB = `9878${Math.floor(100000 + Math.random() * 900000)}`;
+
+        const regA = await fetch(`${baseUrl}/api/stores/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            owner_name: 'Ramesh Kirana',
+            phone: phoneA,
+            password: 'StorePass@123',
+            store_name: 'Ramesh Fresh Mart',
+            address: '12 MG Road',
+            city: 'Indore',
+            state: 'Madhya Pradesh',
+            pincode: '452001',
+            lat: 22.7196,
+            lng: 75.8577,
+            opening_hours: '08:00 AM - 10:00 PM',
+            service_type: 'both',
+            delivery_radius_km: 5,
+            delivery_fee: 10,
+            min_order_amount: 0
+          })
+        });
+        assert.strictEqual(regA.status, 201);
+        const dataA = await regA.json();
+        storeAId = dataA.store.id;
+        ownerAToken = dataA.token;
+
+        const regB = await fetch(`${baseUrl}/api/stores/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            owner_name: 'Suresh Superstore',
+            phone: phoneB,
+            password: 'StorePass@123',
+            store_name: 'Suresh Bazaar',
+            address: '44 Ring Road',
+            city: 'Indore',
+            state: 'Madhya Pradesh',
+            pincode: '452002',
+            lat: 22.725,
+            lng: 75.865,
+            opening_hours: '08:00 AM - 10:00 PM',
+            service_type: 'both',
+            delivery_radius_km: 5,
+            delivery_fee: 10,
+            min_order_amount: 0
+          })
+        });
+        assert.strictEqual(regB.status, 201);
+        const dataB = await regB.json();
+        storeBId = dataB.store.id;
+        ownerBToken = dataB.token;
+
+        for (const sid of [storeAId, storeBId]) {
+          const appr = await fetch(`${baseUrl}/api/admin/stores/${sid}/approval`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+            body: JSON.stringify({ approval_status: 'approved' })
+          });
+          assert.strictEqual(appr.status, 200);
+        }
+
+        // 1. Category checks & invalid product creation validation
+        const catsRes = await fetch(`${baseUrl}/api/categories`);
+        assert.strictEqual(catsRes.status, 200);
+        const cats = await catsRes.json();
+        assert.ok(Array.isArray(cats) && cats.length >= 1, 'Categories endpoint must return active categories');
+
+        const unknownCatFilter = await fetch(`${baseUrl}/api/products?category=nonexistent-category-xyz`);
+        assert.strictEqual(unknownCatFilter.status, 200);
+        assert.deepStrictEqual(await unknownCatFilter.json(), [], 'Unknown category filter must return empty array');
+
+        const badCatProd = await fetch(`${baseUrl}/api/store-owner/products`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ category_id: 999999, name: 'Ghost Cat Item', unit: '1 kg', price: 50, stock: 5 })
+        });
+        assert.strictEqual(badCatProd.status, 400, 'Creating product with non-existent category_id must return 400');
+
+        const badMrpProd = await fetch(`${baseUrl}/api/store-owner/products`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ category_id: cats[0].id, name: 'Bad MRP', unit: '1 kg', price: 100, mrp: 80, stock: 5 })
+        });
+        assert.strictEqual(badMrpProd.status, 400, 'Creating product with mrp < price must return 400');
+
+        const badStockProd = await fetch(`${baseUrl}/api/store-owner/products`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ category_id: cats[0].id, name: 'Neg Stock', unit: '1 kg', price: 50, stock: -2 })
+        });
+        assert.strictEqual(badStockProd.status, 400, 'Negative stock on create must return 400');
+
+        const badQtyProd = await fetch(`${baseUrl}/api/store-owner/products`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({
+            category_id: cats[0].id,
+            name: 'Bad Qty',
+            unit: '1 pack',
+            price: 50,
+            stock: 5,
+            product_type: 'packaged',
+            min_order_qty: 1.5
+          })
+        });
+        assert.strictEqual(badQtyProd.status, 400, 'Fractional min_order_qty on packaged product must return 400');
+
+        // 2. Image upload, deduplication & strict rejection (SVG / private IP / non-image)
+        const tinyPngDataUrl =
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+
+        const custImgAttempt = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testCustomerToken}` },
+          body: JSON.stringify({ image_url: tinyPngDataUrl })
+        });
+        assert.strictEqual(custImgAttempt.status, 403, 'Customer must not upload store-owner product images');
+
+        const svgReject = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ image_url: 'data:image/svg+xml;base64,PHN2Zy8+' })
+        });
+        assert.strictEqual(svgReject.status, 400, 'SVG data URL upload must be rejected');
+
+        const ssrfReject = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ image_url: 'http://127.0.0.1/secret.png' })
+        });
+        assert.strictEqual(ssrfReject.status, 400, 'Private IP image URL must be rejected');
+
+        const upload1 = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ image_url: tinyPngDataUrl })
+        });
+        assert.strictEqual(upload1.status, 201);
+        const up1Data = await upload1.json();
+        assert.strictEqual(up1Data.deduplicated, false);
+        assert.ok(up1Data.hash);
+
+        const upload2 = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ image_url: tinyPngDataUrl })
+        });
+        assert.strictEqual(upload2.status, 200);
+        const up2Data = await upload2.json();
+        assert.strictEqual(up2Data.deduplicated, true, 'Identical image re-upload must deduplicate');
+        assert.strictEqual(up2Data.hash, up1Data.hash);
+
+        const imgListRes = await fetch(`${baseUrl}/api/store-owner/images`, {
+          headers: { Authorization: `Bearer ${ownerAToken}` }
+        });
+        assert.strictEqual(imgListRes.status, 200);
+        const imgList = await imgListRes.json();
+        assert.strictEqual(
+          imgList.filter((img: any) => img.hash === up1Data.hash).length,
+          1,
+          'Store image library must contain only one deduplicated record per hash'
+        );
+
+        // 3. Store A creates real grocery products for search, editing & stock tests
+        const createProd = async (payload: Record<string, any>) => {
+          const res = await fetch(`${baseUrl}/api/store-owner/products`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+            body: JSON.stringify({ category_id: cats[0].id, ...payload })
+          });
+          assert.strictEqual(res.status, 201, `Create product ${payload.name} should return 201`);
+          const prod = await res.json();
+          createdProdIds.push(prod.id);
+          return prod;
+        };
+
+        const dalProd = await createProd({
+          name: 'Toor Dal',
+          brand: 'Desi Harvest',
+          unit: '1 kg',
+          price: 145,
+          mrp: 165,
+          stock: 6,
+          product_type: 'packaged',
+          min_order_qty: 1,
+          max_order_qty: 10,
+          image_url: up1Data.image_url
+        });
+        await createProd({
+          name: 'Whole Wheat Atta',
+          unit: '5 kg',
+          price: 220,
+          mrp: 250,
+          stock: 8,
+          product_type: 'packaged'
+        });
+        await createProd({
+          name: 'Fresh Buffalo Milk',
+          unit: '1 L',
+          price: 68,
+          mrp: 72,
+          stock: 10,
+          product_type: 'packaged'
+        });
+        const paneerProd = await createProd({
+          name: 'Farm Paneer',
+          unit: '200 g',
+          price: 90,
+          mrp: 100,
+          stock: 5,
+          product_type: 'packaged'
+        });
+        await createProd({
+          name: 'Red Onion',
+          unit: '1 kg',
+          price: 40,
+          mrp: 50,
+          stock: 12,
+          product_type: 'loose'
+        });
+
+        // Verify store isolation on Store B & public product sanitization
+        const storeBCatalog = await (await fetch(`${baseUrl}/api/stores/${storeBId}/products`)).json();
+        assert.strictEqual(
+          storeBCatalog.some((p: any) => p.id === dalProd.id),
+          false,
+          'Store A products must never leak into Store B catalog'
+        );
+
+        const publicDal = await (await fetch(`${baseUrl}/api/products/${dalProd.id}`)).json();
+        assert.strictEqual(publicDal.purchase_cost, undefined, 'Public product API must strip purchase_cost');
+
+        // Store B cannot edit/delete/adjust stock of Store A product
+        const crossEdit = await fetch(`${baseUrl}/api/store-owner/products/${dalProd.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerBToken}` },
+          body: JSON.stringify({ name: 'Hijacked' })
+        });
+        assert.strictEqual(crossEdit.status, 403, 'Store B cannot edit Store A product');
+
+        const crossStock = await fetch(`${baseUrl}/api/store-owner/products/${dalProd.id}/stock`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerBToken}` },
+          body: JSON.stringify({ stock: 99 })
+        });
+        assert.strictEqual(crossStock.status, 403, 'Store B cannot adjust Store A product stock');
+
+        // Edit product: empty name rejected; image_url: null clears image cleanly
+        const emptyNamePut = await fetch(`${baseUrl}/api/store-owner/products/${dalProd.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ name: '   ' })
+        });
+        assert.strictEqual(emptyNamePut.status, 400, 'Empty name on PUT must return 400');
+
+        const clearImgPut = await fetch(`${baseUrl}/api/store-owner/products/${dalProd.id}`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ image_url: null })
+        });
+        assert.strictEqual(clearImgPut.status, 200);
+        const clearedProd = await clearImgPut.json();
+        assert.strictEqual(clearedProd.image_url, null, 'Setting image_url: null must clear existing product image');
+
+        // 4. Backend product search & nearby store search normalization / synonym / typo checks
+        const searchExpectations: Array<[string, string]> = [
+          ['  tOoR   dAl  ', 'Toor Dal'],
+          ['daal', 'Toor Dal'],
+          ['aata', 'Whole Wheat Atta'],
+          ['doodh', 'Fresh Buffalo Milk'],
+          ['pyaz', 'Red Onion'],
+          ['paner', 'Farm Paneer']
+        ];
+        for (const [q, expectedName] of searchExpectations) {
+          const sRes = await fetch(`${baseUrl}/api/stores/${storeAId}/products?search=${encodeURIComponent(q)}`);
+          assert.strictEqual(sRes.status, 200);
+          const items = await sRes.json();
+          assert.ok(
+            items.some((p: any) => p.name === expectedName),
+            `Store product search "${q}" must match "${expectedName}"`
+          );
+        }
+
+        const noMatchRes = await fetch(`${baseUrl}/api/stores/${storeAId}/products?search=zzzznomatchxyz999`);
+        assert.strictEqual(noMatchRes.status, 200);
+        assert.deepStrictEqual(await noMatchRes.json(), [], 'Non-matching product search must return []');
+
+        const nearbyBySynonym = await fetch(`${baseUrl}/api/stores/nearby?lat=22.7196&lng=75.8577&search=daal`);
+        assert.strictEqual(nearbyBySynonym.status, 200);
+        const nearbyStores = await nearbyBySynonym.json();
+        assert.ok(nearbyStores.some((s: any) => s.id === storeAId), 'Nearby store search must match product synonyms');
+
+        // 5. Stock adjustment, non-negative check, auto-unavailable at 0, and restore on restock
+        const negAdjust = await fetch(`${baseUrl}/api/store-owner/products/${paneerProd.id}/stock`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ stock: -1 })
+        });
+        assert.strictEqual(negAdjust.status, 400, 'Stock adjustment cannot set negative stock');
+
+        const zeroAdjust = await fetch(`${baseUrl}/api/store-owner/products/${paneerProd.id}/stock`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ stock: 0, notes: 'Sold out' })
+        });
+        assert.strictEqual(zeroAdjust.status, 200);
+        const zeroProd = await zeroAdjust.json();
+        assert.strictEqual(zeroProd.stock, 0);
+        assert.strictEqual(zeroProd.is_active, false, 'Zero stock must mark product unavailable');
+
+        const restockAdjust = await fetch(`${baseUrl}/api/store-owner/products/${paneerProd.id}/stock`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ stock: 5, notes: 'Morning restock' })
+        });
+        assert.strictEqual(restockAdjust.status, 200);
+        const restockedProd = await restockAdjust.json();
+        assert.strictEqual(restockedProd.stock, 5);
+        assert.strictEqual(restockedProd.is_active, true, 'Restocking > 0 must restore availability');
+
+        const invLogsRes = await fetch(`${baseUrl}/api/store-owner/inventory-logs`, {
+          headers: { Authorization: `Bearer ${ownerAToken}` }
+        });
+        assert.strictEqual(invLogsRes.status, 200);
+        const invLogs = await invLogsRes.json();
+        assert.ok(invLogs.some((l: any) => l.product_id === paneerProd.id), 'Inventory adjustment must write log');
+
+        // 6. Duplicate cart line aggregation (pricing quote + checkout) & tamper resistance
+        const dupQuoteRes = await fetch(`${baseUrl}/api/pricing/calculate-cart`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            items: [
+              { product_id: paneerProd.id, quantity: 3 },
+              { product_id: paneerProd.id, quantity: 3 }
+            ]
+          })
+        });
+        assert.strictEqual(dupQuoteRes.status, 200);
+        const dupQuote = await dupQuoteRes.json();
+        assert.strictEqual(dupQuote.all_valid, false, 'Duplicate cart items exceeding stock (3+3 > 5) must fail validation');
+
+        const dupExceedOrder = await fetch(`${baseUrl}/api/orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testCustomerToken}` },
+          body: JSON.stringify({
+            store_id: storeAId,
+            fulfillment_type: 'pickup',
+            payment_mode: 'Pay at Store',
+            items: [
+              { product_id: paneerProd.id, quantity: 3 },
+              { product_id: paneerProd.id, quantity: 3 }
+            ]
+          })
+        });
+        assert.strictEqual(dupExceedOrder.status, 400, 'Checkout with duplicate product_ids exceeding stock must fail');
+
+        const dupValidOrder = await fetch(`${baseUrl}/api/orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testCustomerToken}` },
+          body: JSON.stringify({
+            store_id: storeAId,
+            fulfillment_type: 'pickup',
+            payment_mode: 'Pay at Store',
+            subtotal: 1,
+            total_amount: 1,
+            items: [
+              { product_id: paneerProd.id, quantity: 1, price: 1 },
+              { product_id: paneerProd.id, quantity: 1, price: 1 }
+            ]
+          })
+        });
+        assert.strictEqual(dupValidOrder.status, 201, 'Valid duplicate product_id lines should aggregate to qty=2');
+        const validOrder = await dupValidOrder.json();
+        assert.strictEqual(Number(validOrder.order?.subtotal), 180, 'Server must compute authoritative subtotal (2 * 90 = 180)');
+        const afterDupProd = await productsRepo.findById(paneerProd.id);
+        assert.strictEqual(afterDupProd?.stock, 3, 'Aggregated duplicate cart checkout must deduct 2 leaving 3');
+
+        // 7. Closed store blocks checkout cleanly
+        await fetch(`${baseUrl}/api/store-owner/my-store`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ is_open: false })
+        });
+        const closedOrderRes = await fetch(`${baseUrl}/api/orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testCustomerToken}` },
+          body: JSON.stringify({
+            store_id: storeAId,
+            fulfillment_type: 'pickup',
+            payment_mode: 'Pay at Store',
+            items: [{ product_id: paneerProd.id, quantity: 1 }]
+          })
+        });
+        assert.strictEqual(closedOrderRes.status, 400, 'Ordering from closed store must return 400');
+
+        await fetch(`${baseUrl}/api/store-owner/my-store`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({ is_open: true })
+        });
+
+        // 8. Concurrent checkout race on remaining 3 units -> exactly 1 succeeds, stock never negative
+        const placeRaceOrder = () =>
+          fetch(`${baseUrl}/api/orders`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${testCustomerToken}` },
+            body: JSON.stringify({
+              store_id: storeAId,
+              fulfillment_type: 'pickup',
+              payment_mode: 'Pay at Store',
+              items: [{ product_id: paneerProd.id, quantity: 3 }]
+            })
+          });
+        const [race1, race2] = await Promise.all([placeRaceOrder(), placeRaceOrder()]);
+        const statuses = [race1.status, race2.status].sort((a, b) => a - b);
+        assert.deepStrictEqual(statuses, [201, 400], 'Concurrent scarce-stock race must let exactly 1 succeed and 1 fail');
+        const finalPaneer = await productsRepo.findById(paneerProd.id);
+        assert.strictEqual(finalPaneer?.stock, 0, 'Final stock after concurrent race must be 0, never negative');
+
+        // 9. Hardening checks: IPv4-mapped IPv6 SSRF rejection, store combined media limit (>850KB), retired admin delivery route 410
+        for (const ssrfUrl of ['http://[::ffff:127.0.0.1]/x.png', 'http://[::ffff:169.254.169.254]/x.png']) {
+          const ssrfRes = await fetch(`${baseUrl}/api/store-owner/products/${paneerProd.id}`, {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+            body: JSON.stringify({ image_url: ssrfUrl })
+          });
+          assert.strictEqual(ssrfRes.status, 400, `SSRF URL ${ssrfUrl} must return 400`);
+        }
+
+        const giantLogo = `data:image/png;base64,${'A'.repeat(300000)}`;
+        const giantBanner = `data:image/png;base64,${'B'.repeat(300000)}`;
+        const giantPhoto = `data:image/png;base64,${'C'.repeat(300000)}`;
+        const oversizedMediaRes = await fetch(`${baseUrl}/api/store-owner/my-store`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${ownerAToken}` },
+          body: JSON.stringify({
+            logo_url: giantLogo,
+            banner_url: giantBanner,
+            photos: [giantPhoto]
+          })
+        });
+        assert.strictEqual(oversizedMediaRes.status, 400, 'Store combined media > 850KB must be rejected with 400');
+
+        const retiredDeliveryRes = await fetch(`${baseUrl}/api/admin/settings/delivery`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ base_fee: 10 })
+        });
+        assert.strictEqual(retiredDeliveryRes.status, 410, 'Retired PUT /api/admin/settings/delivery must return 410 Gone');
+
+        // 10. Store owner soft-deletes product cleanly
+        const delRes = await fetch(`${baseUrl}/api/store-owner/products/${dalProd.id}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${ownerAToken}` }
+        });
+        assert.strictEqual(delRes.status, 200);
+        const deletedGet = await fetch(`${baseUrl}/api/products/${dalProd.id}`);
+        assert.strictEqual(deletedGet.status, 404, 'Deleted product must return 404 on public lookup');
+      } finally {
+        for (const pid of createdProdIds) {
+          await productsRepo.softDelete(pid).catch(() => {});
+        }
+        if (storeAId) await storesRepo.update(storeAId, { is_active: false }).catch(() => {});
+        if (storeBId) await storesRepo.update(storeBId, { is_active: false }).catch(() => {});
+      }
+    });
+
+    // 58. AUTH TOKEN REVOCATION ON EXPLICIT LOGOUT
+    await test('Auth Token Revocation on Explicit Logout (token_version bump)', async () => {
+      const logoutPhone = `98${String(Date.now()).slice(-8)}`;
+      const regRes = await fetch(`${baseUrl}/api/auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          phone: logoutPhone,
+          name: 'Logout Test User',
+          password: 'TestUser@1234',
+          address: 'Test Lane'
+        })
+      });
+      assert.strictEqual(regRes.status, 201);
+      const regData = await regRes.json();
+      const firstToken = regData.token;
+      assert.ok(firstToken, 'Registration must issue JWT token');
+
+      const meBefore = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${firstToken}` }
+      });
+      assert.strictEqual(meBefore.status, 200, 'Fresh token must pass /api/auth/me before logout');
+
+      const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${firstToken}` }
+      });
+      assert.strictEqual(logoutRes.status, 200);
+
+      const meAfterLogout = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${firstToken}` }
+      });
+      assert.strictEqual(meAfterLogout.status, 401, 'Logged-out JWT must be immediately rejected with 401');
+
+      const reLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: logoutPhone, password: 'TestUser@1234' })
+      });
+      assert.strictEqual(reLoginRes.status, 200, 'Re-login after logout must succeed');
+      const reLoginData = await reLoginRes.json();
+      const meAfterReLogin = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: `Bearer ${reLoginData.token}` }
+      });
+      assert.strictEqual(meAfterReLogin.status, 200, 'New token issued after re-login must work');
+    });
+
+    // 59. STORE IMAGE LIBRARY LIFECYCLE, CROSS-STORE ISOLATION & PICKUP-ONLY DELIVERY QUOTE
+    await test('Store Image Library Upload/Dedup/Delete Isolation & Pickup-Only Store Delivery Quote', async () => {
+      // Create a second approved store to verify cross-store delete isolation
+      const secondOwnerPhone = `97${String(Date.now()).slice(-8)}`;
+      const regStoreRes = await fetch(`${baseUrl}/api/stores/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          owner_name: 'Kochi Owner',
+          phone: secondOwnerPhone,
+          password: 'KochiStore@123',
+          store_name: 'Kochi Pickup Kirana',
+          address: 'MG Road, Ernakulam, Kochi',
+          city: 'Kochi',
+          district: 'Ernakulam',
+          state: 'Kerala',
+          lat: 9.9312,
+          lng: 76.2673,
+          service_type: 'pickup',
+          delivery_radius_km: 5,
+          delivery_fee: 0
+        })
+      });
+      assert.strictEqual(regStoreRes.status, 201);
+      const kochiData = await regStoreRes.json();
+      const kochiStoreId = kochiData.store.id;
+      const kochiToken = kochiData.token;
+
+      try {
+        const approveRes = await fetch(`${baseUrl}/api/admin/stores/${kochiStoreId}/approval`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({ approval_status: 'approved' })
+        });
+        assert.strictEqual(approveRes.status, 200);
+
+        // Pickup-only store returns deliverable: false with store_lat/store_lng and pickup-only reason
+        const quoteRes = await fetch(`${baseUrl}/api/stores/${kochiStoreId}/delivery-quote`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customer_lat: 9.9315, customer_lng: 76.2675 })
+        });
+        assert.strictEqual(quoteRes.status, 200);
+        const quote = await quoteRes.json();
+        assert.strictEqual(quote.deliverable, false, 'Pickup-only store must report deliverable=false');
+        assert.strictEqual(quote.store_lat, 9.9312);
+        assert.strictEqual(quote.store_lng, 76.2673);
+        assert.ok(String(quote.reason || '').includes('Store Pickup only'));
+
+        // Upload valid 1x1 PNG data URL, verify dedup & cross-store delete 403
+        const tinyPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+        const up1 = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${kochiToken}` },
+          body: JSON.stringify({ image_url: tinyPng })
+        });
+        assert.strictEqual(up1.status, 201);
+        const asset1 = await up1.json();
+        assert.strictEqual(asset1.deduplicated, false);
+
+        const up2 = await fetch(`${baseUrl}/api/store-owner/upload-image`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${kochiToken}` },
+          body: JSON.stringify({ image_url: tinyPng })
+        });
+        assert.strictEqual(up2.status, 200);
+        assert.strictEqual((await up2.json()).deduplicated, true);
+
+        const listRes = await fetch(`${baseUrl}/api/store-owner/images`, {
+          headers: { Authorization: `Bearer ${kochiToken}` }
+        });
+        assert.strictEqual(listRes.status, 200);
+        const list = await listRes.json();
+        assert.ok(list.some((a: any) => a.id === asset1.id));
+
+        // Another store owner must be blocked (403) from deleting Kochi store's asset
+        const crossDelRes = await fetch(`${baseUrl}/api/store-owner/images/${encodeURIComponent(asset1.id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${seedStoreOwnerToken}` }
+        });
+        assert.strictEqual(crossDelRes.status, 403, 'Cross-store image asset delete must return 403');
+
+        // Kochi owner deletes own asset cleanly
+        const ownDelRes = await fetch(`${baseUrl}/api/store-owner/images/${encodeURIComponent(asset1.id)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${kochiToken}` }
+        });
+        assert.strictEqual(ownDelRes.status, 200);
+      } finally {
+        await storesRepo.update(kochiStoreId, { is_active: false }).catch(() => {});
+      }
+    });
+
   } finally {
     if (seedStoreId) {
       await storesRepo.update(seedStoreId, { is_active: false }).catch(() => {});

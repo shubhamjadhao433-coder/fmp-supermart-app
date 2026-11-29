@@ -127,7 +127,7 @@ export default function App() {
     };
   }, []);
 
-  // Cart operations (enforces single-store cart cleanly)
+  // Cart operations (enforces single-store cart cleanly & clamps against stock/max_order_qty)
   const handleAddToCart = (product: Product, qty: number = 1) => {
     if (!product || product.is_active === false || Number(product.stock) <= 0) return;
     const cleanQty = Math.round(Number(qty) * 100) / 100;
@@ -142,15 +142,23 @@ export default function App() {
       }
     }
 
+    const stockLimit = Number(product.stock) > 0 ? Number(product.stock) : 0;
+    const maxCap =
+      product.max_order_qty && Number(product.max_order_qty) > 0
+        ? Math.min(stockLimit, Number(product.max_order_qty))
+        : stockLimit;
+
     setCart(prev => {
       const existing = prev.find(i => i.product.id === product.id);
       if (existing) {
-        const nextQty = Math.round((existing.quantity + cleanQty) * 100) / 100;
+        const rawNext = Math.round((existing.quantity + cleanQty) * 100) / 100;
+        const nextQty = maxCap > 0 ? Math.min(rawNext, maxCap) : rawNext;
         return prev.map(i =>
           i.product.id === product.id ? { ...i, product, quantity: nextQty } : i
         );
       }
-      return [...prev, { product, quantity: cleanQty }];
+      const initialQty = maxCap > 0 ? Math.min(cleanQty, maxCap) : cleanQty;
+      return [...prev, { product, quantity: initialQty }];
     });
   };
 
@@ -161,7 +169,16 @@ export default function App() {
       return;
     }
     setCart(prev =>
-      prev.map(i => (i.product.id === productId ? { ...i, quantity: cleanQty } : i))
+      prev.map(i => {
+        if (i.product.id !== productId) return i;
+        const stockLimit = Number(i.product.stock) > 0 ? Number(i.product.stock) : 0;
+        const maxCap =
+          i.product.max_order_qty && Number(i.product.max_order_qty) > 0
+            ? Math.min(stockLimit, Number(i.product.max_order_qty))
+            : stockLimit;
+        const clampedQty = maxCap > 0 ? Math.min(cleanQty, maxCap) : cleanQty;
+        return { ...i, quantity: clampedQty };
+      })
     );
   };
 

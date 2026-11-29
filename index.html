@@ -19,21 +19,29 @@
             return origConsoleError.apply(console, arguments);
           };
 
-          // 2. Global error event suppression
+          // 2. Global error event suppression (strictly Vite HMR only)
           window.addEventListener('error', function(e) {
             const msg = String(e && (e.message || (e.error && e.error.message) || ''));
             const file = String(e && e.filename || '');
-            if (msg.includes('WebSocket') || file.includes('@vite/client') || file.includes('vite')) {
+            if (
+              (msg.includes('WebSocket') && (msg.includes('vite') || msg.includes('hmr'))) ||
+              file.includes('@vite/client') ||
+              file.includes('vite-hmr')
+            ) {
               e.stopImmediatePropagation();
               e.preventDefault();
               return true;
             }
           }, true);
 
-          // 3. Unhandled rejection suppression
+          // 3. Unhandled rejection suppression (strictly Vite HMR only)
           window.addEventListener('unhandledrejection', function(e) {
             const reasonStr = String(e && (e.reason && (e.reason.message || e.reason.stack) || e.reason || ''));
-            if (reasonStr.includes('WebSocket') || reasonStr.includes('@vite/client')) {
+            if (
+              (reasonStr.includes('WebSocket') && (reasonStr.includes('vite') || reasonStr.includes('hmr'))) ||
+              reasonStr.includes('@vite/client') ||
+              reasonStr.includes('vite-hmr')
+            ) {
               e.stopImmediatePropagation();
               e.preventDefault();
             }
@@ -75,7 +83,6 @@
     </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
-    <meta name="google-site-verification" content="TTeS6U9H97oD7DGABZWd95FyJbDPmHX-808pr4lIspQ" />
     <title>FMP Supermart - India's Hyperlocal Multi-Store Grocery & Kirana Marketplace</title>
     <meta name="description" content="FMP Supermart is an India-wide hyperlocal grocery and kirana marketplace connecting customers with verified local supermarkets and neighborhood grocery stores for Cash on Delivery and free store pickup." />
     <link rel="canonical" href="https://fmpsupermart.in/" />
@@ -86,7 +93,6 @@
     <meta name="apple-mobile-web-app-title" content="FMP Mart" />
     <meta name="application-name" content="FMP Mart" />
     <link rel="manifest" href="/manifest.webmanifest" />
-    <link rel="manifest" href="/manifest.json" />
     <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/png" sizes="512x512" href="/pwa-512x512.png" />
