@@ -64,7 +64,7 @@ function createPinIcon(color: 'emerald' | 'purple' | 'warehouse', label?: string
     : '';
 
   return L.divIcon({
-    className: 'fmp-osm-pin',
+    className: 'skirana-osm-pin',
     iconSize: [28, 36],
     iconAnchor: [14, 34],
     html: `

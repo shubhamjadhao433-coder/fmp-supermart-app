@@ -49,7 +49,7 @@ async function runPWATests() {
 
   // 2. Chrome PWA Installability required manifest properties
   assert(Boolean(manifest.id), `Manifest has valid id: "${manifest.id}"`);
-  assert(Boolean(manifest.name && manifest.name.includes('FMP Supermart')), `Manifest name: "${manifest.name}"`);
+  assert(Boolean(manifest.name && manifest.name.includes('S Kirana')), `Manifest name: "${manifest.name}"`);
   assert(Boolean(manifest.short_name && manifest.short_name.length <= 12), `Manifest short_name <= 12 chars: "${manifest.short_name}" (${manifest.short_name.length} chars)`);
   assert(manifest.start_url === '/', `Manifest start_url is "/": "${manifest.start_url}"`);
   assert(manifest.scope === '/', `Manifest scope is "/": "${manifest.scope}"`);

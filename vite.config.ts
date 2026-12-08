@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'FMP Supermart - India Hyperlocal Grocery Marketplace',
-          short_name: 'FMP Mart',
-          description: "India's hyperlocal multi-store grocery and kirana marketplace connecting customers with independent local stores across cities, towns, and villages.",
+          name: 'S Kirana - Online Grocery & Kirana Delivery',
+          short_name: 'S Kirana',
+          description: 'Order fresh groceries, staples, and daily essentials from S Kirana with transparent quantity-slab discounts, scheduled delivery slots, and Cash on Delivery.',
           theme_color: '#059669',
           background_color: '#ffffff',
           display: 'standalone',

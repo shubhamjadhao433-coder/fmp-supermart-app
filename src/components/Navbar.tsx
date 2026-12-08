@@ -6,20 +6,17 @@ import {
   Heart,
   Bell,
   ShoppingCart,
-  User as UserIcon,
   LogOut,
   MapPin,
   ChevronDown,
-  CheckCircle,
   Clock,
-  Phone,
-  ShieldCheck
+  Phone
 } from 'lucide-react';
 import { User, NotificationItem } from '../types.ts';
 
 interface NavbarProps {
-  currentRole: 'customer' | 'admin' | 'store_owner';
-  onRoleChange: (role: 'customer' | 'admin' | 'store_owner') => void;
+  currentRole: 'customer' | 'admin' | 'rider';
+  onRoleChange: (role: 'customer' | 'admin' | 'rider') => void;
   currentUser: User | null;
   onLogout: () => void;
   onOpenAuth: () => void;
@@ -44,7 +41,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   onOpenFavorites,
   onOpenOrders,
   notifications,
-  onMarkNotificationRead,
+  onMarkNotificationRead
 }) => {
   const [showNotifications, setShowNotifications] = useState(false);
   const [showUserMenu, setShowUserMenu] = useState(false);
@@ -53,15 +50,15 @@ export const Navbar: React.FC<NavbarProps> = ({
 
   return (
     <header className="sticky top-0 z-40 bg-white border-b border-gray-200 shadow-xs">
-      {/* Top micro-bar for India-wide Hyperlocal Marketplace */}
+      {/* Top micro-bar */}
       <div className="bg-emerald-900 text-emerald-100 text-xs px-4 py-1.5 flex flex-wrap justify-between items-center gap-2">
         <div className="flex items-center gap-2">
           <MapPin className="w-3.5 h-3.5 text-emerald-300 shrink-0" />
-          <span className="font-semibold text-white">Coverage:</span>
-          <span>All India Hyperlocal Marketplace</span>
+          <span className="font-semibold text-white">S Kirana Express:</span>
+          <span>Fresh Neighborhood Grocery &amp; Daily Essentials</span>
         </div>
         <div className="flex items-center gap-4 text-[11px]">
-          <span className="hidden md:inline">⚡ Local Kirana Stores • Store-Managed COD &amp; Free Store Pickup</span>
+          <span className="hidden md:inline">⚡ Fast Doorstep Delivery • Cash on Delivery with 4-Digit OTP</span>
           <div className="flex items-center gap-2 text-emerald-200">
             <Phone className="w-3 h-3 text-emerald-300" />
             <span>Support: 9699925206</span>
@@ -71,7 +68,7 @@ export const Navbar: React.FC<NavbarProps> = ({
               onClick={onOpenAuth}
               className="text-emerald-200 hover:text-white underline text-[10px] cursor-pointer"
             >
-              Partner &amp; Admin Login
+              Customer, Delivery &amp; Admin Login
             </button>
           )}
         </div>
@@ -91,17 +88,17 @@ export const Navbar: React.FC<NavbarProps> = ({
             <div>
               <div className="flex items-center gap-1.5">
                 <span className="text-xl font-black tracking-tight text-gray-900">
-                  FMP <span className="text-emerald-600">Supermart</span>
+                  S <span className="text-emerald-600">Kirana</span>
                 </span>
                 <span className="bg-amber-100 text-amber-800 text-[10px] font-bold px-1.5 py-0.2 rounded-full uppercase tracking-wider">
-                  India
+                  Fresh
                 </span>
               </div>
-              <p className="text-[11px] text-gray-500 font-medium">Local Kirana &amp; Grocery Marketplace • Delivery &amp; Free Pickup</p>
+              <p className="text-[11px] text-gray-500 font-medium">Grocery &amp; Daily Essentials • Doorstep COD</p>
             </div>
           </div>
 
-          {/* If an Admin or Store Owner is logged in, show their portal controls cleanly */}
+          {/* Admin / Rider Portal Switchers */}
           {currentUser && currentUser.role === 'admin' && (
             <div className="flex items-center gap-2">
               <div className="flex items-center bg-purple-50 border border-purple-200 rounded-xl p-1">
@@ -125,7 +122,36 @@ export const Navbar: React.FC<NavbarProps> = ({
                   }`}
                 >
                   <ShoppingBag className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Customer View</span>
+                  <span>Storefront</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {currentUser && currentUser.role === 'rider' && (
+            <div className="flex items-center gap-2">
+              <div className="flex items-center bg-emerald-50 border border-emerald-200 rounded-xl p-1">
+                <button
+                  onClick={() => onRoleChange('rider')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                    currentRole === 'rider'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-emerald-700 hover:bg-emerald-100'
+                  }`}
+                >
+                  <Truck className="w-3.5 h-3.5" />
+                  <span>Delivery Portal</span>
+                </button>
+                <button
+                  onClick={() => onRoleChange('customer')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                    currentRole === 'customer'
+                      ? 'bg-white text-gray-900 shadow-xs'
+                      : 'text-gray-600 hover:text-gray-900'
+                  }`}
+                >
+                  <ShoppingBag className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>Storefront</span>
                 </button>
               </div>
             </div>
@@ -133,7 +159,6 @@ export const Navbar: React.FC<NavbarProps> = ({
 
           {/* Action Icons & Profile */}
           <div className="flex items-center gap-2 sm:gap-3">
-            {/* Favorites Icon (Customer View) */}
             {currentRole === 'customer' && (
               <button
                 onClick={onOpenFavorites}
@@ -149,7 +174,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            {/* Notification Bell */}
             {currentUser && (
               <div className="relative">
                 <button
@@ -165,7 +189,6 @@ export const Navbar: React.FC<NavbarProps> = ({
                   )}
                 </button>
 
-                {/* Notifications Dropdown */}
                 {showNotifications && (
                   <div className="absolute right-0 mt-2 w-80 sm:w-96 bg-white rounded-xl shadow-2xl border border-gray-100 py-2 z-50">
                     <div className="px-4 py-2 border-b border-gray-100 flex items-center justify-between">
@@ -188,9 +211,7 @@ export const Navbar: React.FC<NavbarProps> = ({
                           >
                             <div className="flex items-start justify-between gap-2">
                               <span className="font-semibold text-gray-900">{n.title}</span>
-                              {!n.is_read && (
-                                <span className="w-2 h-2 rounded-full bg-emerald-600 shrink-0 mt-1"></span>
-                              )}
+                              {!n.is_read && <span className="w-2 h-2 rounded-full bg-emerald-600 shrink-0 mt-1"></span>}
                             </div>
                             <p className="text-gray-600 mt-1 leading-relaxed">{n.message}</p>
                             <span className="text-[10px] text-gray-400 mt-1 block">
@@ -205,7 +226,6 @@ export const Navbar: React.FC<NavbarProps> = ({
               </div>
             )}
 
-            {/* Cart Icon (Customer View) */}
             {currentRole === 'customer' && (
               <button
                 onClick={onOpenCart}
@@ -219,20 +239,21 @@ export const Navbar: React.FC<NavbarProps> = ({
               </button>
             )}
 
-            {/* User Account / Login */}
             {currentUser ? (
               <div className="relative">
                 <button
                   onClick={() => setShowUserMenu(!showUserMenu)}
                   className="flex items-center gap-1.5 p-1.5 pl-2 rounded-xl bg-gray-50 hover:bg-gray-100 border border-gray-200 transition cursor-pointer"
                 >
-                  <div className={`w-7 h-7 rounded-lg font-bold text-xs flex items-center justify-center ${
-                    currentUser.role === 'admin'
-                      ? 'bg-purple-100 text-purple-800'
-                      : currentUser.role === 'store_owner'
-                      ? 'bg-amber-100 text-amber-800'
-                      : 'bg-emerald-100 text-emerald-800'
-                  }`}>
+                  <div
+                    className={`w-7 h-7 rounded-lg font-bold text-xs flex items-center justify-center ${
+                      currentUser.role === 'admin'
+                        ? 'bg-purple-100 text-purple-800'
+                        : currentUser.role === 'rider'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-emerald-100 text-emerald-800'
+                    }`}
+                  >
                     {currentUser.name.charAt(0)}
                   </div>
                   <span className="hidden lg:inline text-xs font-semibold text-gray-800 max-w-[120px] truncate">
@@ -246,40 +267,68 @@ export const Navbar: React.FC<NavbarProps> = ({
                     <div className="px-3 py-2 border-b border-gray-100">
                       <div className="font-bold text-gray-900">{currentUser.name}</div>
                       <div className="text-[11px] text-gray-500">{currentUser.phone}</div>
-                      <span className={`inline-block mt-1 text-[10px] uppercase font-bold px-1.5 py-0.2 rounded ${
-                        currentUser.role === 'admin'
-                          ? 'bg-purple-100 text-purple-800'
-                          : currentUser.role === 'store_owner'
-                          ? 'bg-amber-100 text-amber-800'
-                          : 'bg-emerald-100 text-emerald-800'
-                      }`}>
-                        {currentUser.role === 'admin' ? 'Platform Admin' : currentUser.role === 'store_owner' ? 'Store Owner' : 'Customer Account'}
+                      <span
+                        className={`inline-block mt-1 text-[10px] uppercase font-bold px-1.5 py-0.2 rounded ${
+                          currentUser.role === 'admin'
+                            ? 'bg-purple-100 text-purple-800'
+                            : currentUser.role === 'rider'
+                            ? 'bg-amber-100 text-amber-800'
+                            : 'bg-emerald-100 text-emerald-800'
+                        }`}
+                      >
+                        {currentUser.role === 'admin'
+                          ? 'Store Admin'
+                          : currentUser.role === 'rider'
+                          ? 'Delivery Boy'
+                          : 'Customer Account'}
                       </span>
                     </div>
 
                     {currentUser.role === 'customer' && (
                       <button
-                        onClick={() => { onOpenOrders(); setShowUserMenu(false); }}
-                        className="w-full text-left px-3 py-2 hover:bg-gray-50 flex items-center gap-2 text-gray-700 font-medium"
+                        onClick={() => {
+                          onOpenOrders();
+                          setShowUserMenu(false);
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-gray-50 flex items-center gap-2 text-gray-700 font-medium cursor-pointer"
                       >
                         <Clock className="w-4 h-4 text-emerald-600" />
-                        <span>My Orders &amp; Pickup Codes</span>
+                        <span>My Orders &amp; Delivery OTPs</span>
                       </button>
                     )}
 
                     {currentUser.role === 'admin' && (
                       <button
-                        onClick={() => { onRoleChange('admin'); setShowUserMenu(false); }}
-                        className="w-full text-left px-3 py-2 hover:bg-purple-50 flex items-center gap-2 text-purple-700 font-medium"
+                        onClick={() => {
+                          onRoleChange('admin');
+                          setShowUserMenu(false);
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-purple-50 flex items-center gap-2 text-purple-700 font-medium cursor-pointer"
                       >
                         <Store className="w-4 h-4" />
                         <span>Admin Dashboard</span>
                       </button>
                     )}
 
+                    {currentUser.role === 'rider' && (
+                      <button
+                        onClick={() => {
+                          onRoleChange('rider');
+                          setShowUserMenu(false);
+                        }}
+                        className="w-full text-left px-3 py-2 hover:bg-emerald-50 flex items-center gap-2 text-emerald-700 font-medium cursor-pointer"
+                      >
+                        <Truck className="w-4 h-4" />
+                        <span>Delivery Boy Portal</span>
+                      </button>
+                    )}
+
                     <button
-                      onClick={() => { onLogout(); setShowUserMenu(false); }}
-                      className="w-full text-left px-3 py-2 hover:bg-red-50 text-red-600 font-medium flex items-center gap-2 border-t border-gray-50"
+                      onClick={() => {
+                        onLogout();
+                        setShowUserMenu(false);
+                      }}
+                      className="w-full text-left px-3 py-2 hover:bg-red-50 text-red-600 font-medium flex items-center gap-2 border-t border-gray-50 cursor-pointer"
                     >
                       <LogOut className="w-4 h-4" />
                       <span>Log Out</span>

@@ -19,12 +19,16 @@ import {
   reviewsRepo,
   auditLogsRepo,
   passwordResetsRepo,
-  storesRepo,
   complaintsRepo,
   addressesRepo,
+  suppliersRepo,
+  purchaseOrdersRepo,
+  codReconciliationsRepo,
+  deliverySlotsRepo,
+  calculateTieredDeliveryFee,
+  DeliverySlab,
   UserDoc,
   OrderDoc,
-  StoreDoc,
   storeImagesRepo,
   sanitizeProductForCustomer
 } from './src/server/firestoreDb.ts';
@@ -33,14 +37,13 @@ import {
   requireRole,
   generateToken,
   logAudit,
-  generatePickupCode,
+  generateDeliveryOTP,
   extractAuthToken,
   verifyTokenUserId,
   AuthenticatedRequest
 } from './src/server/auth.ts';
 import {
   calculateRoadDistanceKm,
-  calculateHaversineKm,
   isValidCoordinate
 } from './src/server/deliveryDistance.ts';
 import {
@@ -53,7 +56,6 @@ import {
   validateAdminPriceSlabs,
   resolveProductQuantityPricing
 } from './src/shared/quantityPricing.ts';
-import { matchesStoreSearch } from './src/shared/productSearch.ts';
 import { collection, getDocs, query, where } from 'firebase/firestore';
 
 dotenv.config();
@@ -105,6 +107,7 @@ function setAuthCookie(req: Request, res: Response, token: string): void {
 function clearAuthCookie(req: Request, res: Response): void {
   const opts = getAuthCookieOptions(req, false);
   res.clearCookie('token', opts);
+  res.clearCookie('s_kirana_token', opts);
   res.clearCookie('fmp_supermart_token', opts);
   res.clearCookie('fmp_token', opts);
 }
@@ -146,12 +149,6 @@ const authRegisterLimiter = createRateLimiter(
   25,
   15 * 60 * 1000,
   'Too many registration requests from this IP. Please try again later.'
-);
-const storeRegisterLimiter = createRateLimiter(
-  'store_register',
-  20,
-  15 * 60 * 1000,
-  'Too many store registration attempts. Please try again later.'
 );
 const forgotPasswordLimiter = createRateLimiter(
   'forgot_password',
@@ -286,10 +283,7 @@ app.get('/robots.txt', (req: Request, res: Response) => {
 app.get('/sitemap.xml', async (req: Request, res: Response) => {
   try {
     const baseUrl = getBaseSiteUrl(req);
-    const [stores, categories] = await Promise.all([
-      storesRepo.listApprovedActive().catch(() => []),
-      categoriesRepo.list().catch(() => [])
-    ]);
+    const categories = await categoriesRepo.list().catch(() => []);
     const nowIso = new Date().toISOString();
     const urls: Array<{ loc: string; lastmod: string; changefreq: string; priority: string }> = [
       { loc: `${baseUrl}/`, lastmod: nowIso, changefreq: 'daily', priority: '1.0' }
@@ -303,14 +297,6 @@ app.get('/sitemap.xml', async (req: Request, res: Response) => {
           priority: '0.7'
         });
       }
-    }
-    for (const st of stores) {
-      urls.push({
-        loc: `${baseUrl}/?store=${encodeURIComponent(String(st.id))}`,
-        lastmod: st.updated_at || st.created_at || nowIso,
-        changefreq: 'daily',
-        priority: '0.8'
-      });
     }
     const xml = [
       '<?xml version="1.0" encoding="UTF-8"?>',
@@ -354,12 +340,15 @@ app.use(async (req, res, next) => {
 // ----------------------------------------------------
 app.get('/api/health', async (req: Request, res: Response) => {
   try {
-    const userCount = await usersRepo.count();
+    const [userCount, deliverySettings] = await Promise.all([
+      usersRepo.count(),
+      settingsRepo.getDeliverySettings()
+    ]);
 
     res.json({
       status: 'healthy',
-      app: 'FMP Supermart',
-      coverage: 'India-Wide Hyperlocal Marketplace',
+      app: 'S Kirana',
+      coverage: 'Local Grocery & Daily Essentials Delivery',
       timestamp: new Date().toISOString(),
       database: {
         healthy: true,
@@ -372,10 +361,10 @@ app.get('/api/health', async (req: Request, res: Response) => {
         warning: null
       },
       businessRules: {
-        deliveryFeeModel: 'Store-Managed Delivery & Free Store Pickup',
-        handlingCharge: 0,
-        paymentMode: 'Cash on Delivery (COD) & Pay at Store',
-        marketplaceMode: 'India-Wide Hyperlocal Multi-Store Grocery Marketplace'
+        deliveryFeeModel: deliverySettings.delivery_pricing_mode === 'per_km' ? 'Per-KM Distance Pricing' : 'Distance Slabs Pricing',
+        handlingCharge: deliverySettings.handling_fee,
+        paymentMode: 'Cash on Delivery (COD)',
+        marketplaceMode: 'Single Dark-Store Grocery Delivery (S Kirana)'
       }
     });
   } catch (err: any) {
@@ -480,185 +469,6 @@ function sanitizeImageValue(val: unknown): string | null {
     return parsed.toString().slice(0, 1500);
   }
   throw new Error('Image must be a valid HTTPS/HTTP URL or PNG/JPG/WebP upload.');
-}
-
-function sanitizeStorePhotos(rawPhotos: unknown): string[] {
-  if (!Array.isArray(rawPhotos)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of rawPhotos) {
-    if (out.length >= 4) break;
-    const clean = sanitizeImageValue(item);
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      out.push(clean);
-    }
-  }
-  return out;
-}
-
-function assertTotalStoreMediaSize(
-  logoUrl: string | null | undefined,
-  bannerUrl: string | null | undefined,
-  photos: string[]
-): void {
-  const totalBytes =
-    (logoUrl ? logoUrl.length : 0) +
-    (bannerUrl ? bannerUrl.length : 0) +
-    photos.reduce((sum, p) => sum + (p ? p.length : 0), 0);
-  if (totalBytes > 850_000) {
-    throw new Error(
-      'Combined store photos, logo, and banner exceed the 850 KB profile limit. Please upload smaller images or fewer photos.'
-    );
-  }
-}
-
-function parseTimeMinutes(raw: string): number | null {
-  const clean = raw.trim().toUpperCase();
-  const m12 = /^(\d{1,2}):(\d{2})\s*(AM|PM)$/.exec(clean);
-  if (m12) {
-    let h = Number(m12[1]);
-    const mins = Number(m12[2]);
-    if (h < 1 || h > 12 || mins < 0 || mins > 59) return null;
-    if (m12[3] === 'AM') {
-      if (h === 12) h = 0;
-    } else if (h !== 12) {
-      h += 12;
-    }
-    return h * 60 + mins;
-  }
-  const m24 = /^(\d{1,2}):(\d{2})$/.exec(clean);
-  if (m24) {
-    const h = Number(m24[1]);
-    const mins = Number(m24[2]);
-    if (h < 0 || h > 23 || mins < 0 || mins > 59) return null;
-    return h * 60 + mins;
-  }
-  return null;
-}
-
-function evaluateStoreOperatingHours(store: StoreDoc): {
-  schedule_is_open: boolean;
-  schedule_note: string | null;
-} {
-  if (store.is_open === false) {
-    return { schedule_is_open: false, schedule_note: 'Closed by store owner' };
-  }
-
-  let dayShort = '';
-  let nowMinutes = -1;
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: 'Asia/Kolkata',
-      weekday: 'short',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false
-    }).formatToParts(new Date());
-    const wd = parts.find(p => p.type === 'weekday')?.value || '';
-    const hr = Number(parts.find(p => p.type === 'hour')?.value);
-    const mn = Number(parts.find(p => p.type === 'minute')?.value);
-    dayShort = wd.slice(0, 3);
-    if (Number.isFinite(hr) && Number.isFinite(mn)) {
-      nowMinutes = (hr % 24) * 60 + mn;
-    }
-  } catch {
-    return { schedule_is_open: true, schedule_note: null };
-  }
-
-  const closedDays = Array.isArray(store.weekly_closed_days) ? store.weekly_closed_days : [];
-  if (dayShort && closedDays.some(d => d.toLowerCase().startsWith(dayShort.toLowerCase()))) {
-    return { schedule_is_open: false, schedule_note: `Weekly holiday (${dayShort})` };
-  }
-
-  let openMin: number | null = store.opening_time ? parseTimeMinutes(store.opening_time) : null;
-  let closeMin: number | null = store.closing_time ? parseTimeMinutes(store.closing_time) : null;
-
-  if ((openMin === null || closeMin === null) && store.opening_hours) {
-    const rangeMatch = /(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)\s*[-–to]+\s*(\d{1,2}:\d{2}(?:\s*(?:AM|PM))?)/i.exec(store.opening_hours);
-    if (rangeMatch) {
-      openMin = parseTimeMinutes(rangeMatch[1]);
-      closeMin = parseTimeMinutes(rangeMatch[2]);
-    }
-  }
-
-  if (openMin !== null && closeMin !== null && nowMinutes >= 0) {
-    const isWithin =
-      closeMin >= openMin
-        ? nowMinutes >= openMin && nowMinutes <= closeMin
-        : nowMinutes >= openMin || nowMinutes <= closeMin;
-    if (!isWithin) {
-      return {
-        schedule_is_open: false,
-        schedule_note: `Outside hours (${store.opening_hours})`
-      };
-    }
-  }
-
-  return { schedule_is_open: true, schedule_note: null };
-}
-
-function sanitizePublicStore(
-  store: StoreDoc,
-  extra?: { distance_km?: number | null; product_count?: number; available_product_names?: string[] }
-) {
-  const { schedule_is_open, schedule_note } = evaluateStoreOperatingHours(store);
-  const supportsDelivery = store.service_type === 'delivery' || store.service_type === 'both';
-  const supportsPickup = store.service_type === 'pickup' || store.service_type === 'both';
-  const radius = Math.max(0.5, Number(store.delivery_radius_km) || 5);
-  const dist = extra?.distance_km;
-  const hasDist = typeof dist === 'number' && Number.isFinite(dist);
-  const withinDeliveryRadius = hasDist ? dist <= radius : null;
-  const deliveryAvailable = hasDist ? supportsDelivery && Boolean(withinDeliveryRadius) : supportsDelivery;
-
-  return {
-    id: store.id,
-    name: store.name,
-    description: store.description || null,
-    email: store.email || null,
-    address: store.address,
-    landmark: store.landmark || null,
-    locality: store.locality || null,
-    village: store.village || null,
-    city: store.city || '',
-    district: store.district || null,
-    state: store.state || null,
-    pincode: store.pincode || '',
-    lat: store.lat,
-    lng: store.lng,
-    logo_url: store.logo_url || null,
-    banner_url: store.banner_url || null,
-    photos: Array.isArray(store.photos) ? store.photos : [],
-    opening_hours: store.opening_hours,
-    opening_time: store.opening_time || null,
-    closing_time: store.closing_time || null,
-    weekly_closed_days: Array.isArray(store.weekly_closed_days) ? store.weekly_closed_days : [],
-    service_type: store.service_type,
-    delivery_radius_km: radius,
-    delivery_fee: store.delivery_fee,
-    min_order_amount: store.min_order_amount,
-    delivery_info: store.delivery_info || null,
-    approval_status: store.approval_status,
-    is_active: store.is_active,
-    is_open: store.is_open,
-    schedule_is_open,
-    schedule_note,
-    within_delivery_radius: withinDeliveryRadius,
-    delivery_available: deliveryAvailable,
-    pickup_available: supportsPickup,
-    created_at: store.created_at,
-    ...(extra || {})
-  };
-}
-
-function formatTime12h(hhmm: string): string {
-  const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm.trim());
-  if (!m) return hhmm.trim();
-  let h = Number(m[1]);
-  const mins = m[2];
-  const ampm = h >= 12 ? 'PM' : 'AM';
-  h = h % 12 || 12;
-  return `${String(h).padStart(2, '0')}:${mins} ${ampm}`;
 }
 
 function maskPhone(rawPhone?: string | null): string {
@@ -783,12 +593,12 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
       return res.status(401).json({ error: 'No account found with this mobile number.' });
     }
 
-    const eligibleUsers = matchedUsers.filter(u => u.role !== 'rider');
+    const eligibleUsers = matchedUsers.filter(u => ['customer', 'admin', 'rider'].includes(u.role));
     if (eligibleUsers.length === 0) {
-      return res.status(403).json({ error: 'Platform delivery rider accounts have been retired.' });
+      return res.status(403).json({ error: 'Account role is not supported on S Kirana.' });
     }
 
-    // Check password across eligible active marketplace roles (customer, store_owner, admin)
+    // Check password across eligible S Kirana roles (customer, rider, admin)
     let matchedUser: UserDoc | null = null;
     for (const u of eligibleUsers) {
       const isMatch = await bcrypt.compare(cleanPassword, u.password_hash);
@@ -802,12 +612,8 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
       return res.status(401).json({ error: 'Incorrect password. Please try again.' });
     }
 
-    if (!['customer', 'store_owner', 'admin'].includes(matchedUser.role)) {
-      return res.status(403).json({ error: 'Unsupported account role.' });
-    }
-
     if (matchedUser.is_active === false) {
-      return res.status(403).json({ error: 'Your account is deactivated. Please contact FMP Supermart platform support (9699925206).' });
+      return res.status(403).json({ error: 'Your account is deactivated. Please contact S Kirana support (9699925206).' });
     }
 
     const userPayload = {
@@ -816,7 +622,6 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
       name: matchedUser.name,
       email: matchedUser.email,
       role: matchedUser.role,
-      store_id: matchedUser.store_id ?? null,
       status: 'active',
       is_active: true,
       address: matchedUser.address,
@@ -874,7 +679,7 @@ app.post('/api/auth/forgot-password-request', forgotPasswordLimiter, async (req:
     }
 
     const matchedUsers = await usersRepo.findByPhone(cleanPhone);
-    const eligibleUsers = matchedUsers.filter(u => u.role !== 'rider');
+    const eligibleUsers = matchedUsers.filter(u => ['customer', 'admin', 'rider'].includes(u.role));
     if (eligibleUsers.length === 0) {
       return res.status(404).json({ error: 'No account found with this mobile number. Please check the number or register as a new customer.' });
     }
@@ -892,9 +697,9 @@ app.post('/api/auth/forgot-password-request', forgotPasswordLimiter, async (req:
     );
 
     res.json({
-      message: 'Password reset request registered successfully! FMP Supermart platform support has received your ticket.',
+      message: 'Password reset request registered successfully! S Kirana Support Desk has received your ticket.',
       support_phone: '9699925206',
-      support_address: 'FMP Supermart India Support Desk'
+      support_address: 'S Kirana Support Desk'
     });
   } catch (err: any) {
     console.error('Forgot password error:', err);
@@ -912,7 +717,7 @@ app.get('/api/admin/password-reset-requests', requireAuth, requireRole(['admin']
   }
 });
 
-// Admin reset password for a user
+// Admin reset password for a user (Customer or Delivery Boy)
 app.post('/api/admin/reset-user-password', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { phone, new_password, request_id } = req.body;
@@ -931,7 +736,7 @@ app.post('/api/admin/reset-user-password', requireAuth, requireRole(['admin']), 
       return res.status(404).json({ error: 'User not found.' });
     }
 
-    const targetUsers = users.filter(u => u.role !== 'admin' && u.role !== 'rider');
+    const targetUsers = users.filter(u => u.role !== 'admin');
     if (targetUsers.length === 0) {
       return res.status(403).json({
         error: 'Forbidden: Admin passwords cannot be reset through the support password-reset endpoint.'
@@ -969,11 +774,10 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res:
   try {
     if (
       req.body.role !== undefined ||
-      req.body.is_active !== undefined ||
-      req.body.store_id !== undefined
+      req.body.is_active !== undefined
     ) {
       return res.status(403).json({
-        error: 'Forbidden: Account role, store ownership, and active status cannot be modified via profile editing.'
+        error: 'Forbidden: Account role and active status cannot be modified via profile editing.'
       });
     }
 
@@ -1084,16 +888,141 @@ app.get('/api/categories', async (req: Request, res: Response) => {
 });
 
 // ----------------------------------------------------
-// Delivery Settings & Delivery Slots Endpoints
-// Admin has complete control over delivery fee & handling
+// Delivery Settings & Delivery Slots Endpoints (S Kirana Dark-Store Admin Control)
 // ----------------------------------------------------
-app.all(['/api/settings/delivery', '/api/admin/settings/delivery'], (req: Request, res: Response) => {
-  return res.status(410).json({
-    error: 'Central warehouse delivery settings have been retired. Delivery fees and radius are managed per store.'
-  });
+app.get('/api/settings/delivery', async (_req: Request, res: Response) => {
+  try {
+    const settings = await settingsRepo.getDeliverySettings();
+    res.json(settings);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
 });
 
-// Public minimal platform status (NEVER exposes monetization flags)
+app.get('/api/admin/settings/delivery', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const settings = await settingsRepo.getDeliverySettings();
+    res.json(settings);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.put('/api/admin/settings/delivery', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const body = req.body || {};
+    const {
+      default_delivery_fee,
+      handling_fee,
+      min_order_amount,
+      free_delivery_threshold,
+      max_delivery_distance_km,
+      delivery_pricing_mode,
+      per_km_rate,
+      base_delivery_fee,
+      delivery_slabs,
+      delivery_areas,
+      warehouse_lat,
+      warehouse_lng,
+      warehouse_address
+    } = body;
+
+    if (delivery_pricing_mode !== undefined && !['slabs', 'per_km'].includes(delivery_pricing_mode)) {
+      return res.status(400).json({ error: 'delivery_pricing_mode must be "slabs" or "per_km".' });
+    }
+
+    let cleanedSlabs: DeliverySlab[] | undefined;
+    if (delivery_slabs !== undefined) {
+      if (!Array.isArray(delivery_slabs) || delivery_slabs.length === 0) {
+        return res.status(400).json({ error: 'At least one delivery distance slab is required.' });
+      }
+      cleanedSlabs = delivery_slabs.map((s: any, idx: number) => {
+        const minKm = Number(s?.min_km);
+        const maxKm = Number(s?.max_km);
+        const fee = Number(s?.fee);
+        if (!Number.isFinite(minKm) || minKm < 0 || !Number.isFinite(maxKm) || maxKm <= minKm || !Number.isFinite(fee) || fee < 0) {
+          throw new Error(`Invalid delivery slab #${idx + 1}: ensure min_km >= 0, max_km > min_km, and fee >= 0.`);
+        }
+        return {
+          min_km: Math.round(minKm * 100) / 100,
+          max_km: Math.round(maxKm * 100) / 100,
+          fee: Math.round(fee * 100) / 100,
+          label: s?.label ? String(s.label).trim().slice(0, 60) : `${minKm} - ${maxKm} km`
+        };
+      });
+      cleanedSlabs.sort((a, b) => a.min_km - b.min_km);
+    }
+
+    if (warehouse_lat !== undefined || warehouse_lng !== undefined) {
+      if (!isValidCoordinate(Number(warehouse_lat), Number(warehouse_lng))) {
+        return res.status(400).json({ error: 'Invalid S Kirana store coordinates.' });
+      }
+    }
+
+    const nonNeg = (v: unknown, label: string): number | undefined => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < 0) throw new Error(`${label} cannot be negative.`);
+      return Math.round(n * 100) / 100;
+    };
+
+    const nextDefaultFee = nonNeg(default_delivery_fee, 'Default delivery fee');
+    const nextBaseFee = nonNeg(base_delivery_fee, 'Base delivery fee');
+    const nextPerKmRate = nonNeg(per_km_rate, 'Per-km rate');
+    const nextFreeThreshold = nonNeg(free_delivery_threshold, 'Free delivery threshold');
+    const nextMaxDist = nonNeg(max_delivery_distance_km, 'Max delivery distance');
+    const nextMinOrder = nonNeg(min_order_amount, 'Minimum order amount');
+    const nextHandlingFee = nonNeg(handling_fee, 'Handling fee');
+
+    if (nextMaxDist !== undefined && nextMaxDist <= 0) {
+      return res.status(400).json({ error: 'Max delivery distance must be greater than 0 km.' });
+    }
+
+    let cleanedAreas: string[] | undefined;
+    if (delivery_areas !== undefined) {
+      if (Array.isArray(delivery_areas)) {
+        cleanedAreas = delivery_areas.map((a: any) => String(a).trim()).filter(Boolean).slice(0, 30);
+      } else {
+        cleanedAreas = String(delivery_areas)
+          .split(',')
+          .map(a => a.trim())
+          .filter(Boolean)
+          .slice(0, 30);
+      }
+    }
+
+    const updated = await settingsRepo.updateDeliverySettings({
+      ...(nextDefaultFee !== undefined ? { default_delivery_fee: nextDefaultFee } : {}),
+      ...(nextBaseFee !== undefined ? { base_delivery_fee: nextBaseFee } : {}),
+      ...(nextPerKmRate !== undefined ? { per_km_rate: nextPerKmRate } : {}),
+      ...(nextFreeThreshold !== undefined ? { free_delivery_threshold: nextFreeThreshold } : {}),
+      ...(nextMaxDist !== undefined ? { max_delivery_distance_km: nextMaxDist } : {}),
+      ...(nextMinOrder !== undefined ? { min_order_amount: nextMinOrder } : {}),
+      ...(nextHandlingFee !== undefined ? { handling_fee: nextHandlingFee } : {}),
+      ...(delivery_pricing_mode !== undefined ? { delivery_pricing_mode } : {}),
+      ...(cleanedSlabs !== undefined ? { delivery_slabs: cleanedSlabs } : {}),
+      ...(cleanedAreas !== undefined ? { delivery_areas: cleanedAreas } : {}),
+      ...(warehouse_lat !== undefined ? { warehouse_lat: Number(warehouse_lat) } : {}),
+      ...(warehouse_lng !== undefined ? { warehouse_lng: Number(warehouse_lng) } : {}),
+      ...(warehouse_address !== undefined ? { warehouse_address: String(warehouse_address).trim().slice(0, 200) } : {})
+    });
+
+    await logAudit(
+      req.user!.id,
+      'admin',
+      'DELIVERY_SETTINGS_UPDATED',
+      'settings',
+      'delivery_config',
+      `Updated S Kirana delivery config (${updated.delivery_pricing_mode}, max ${updated.max_delivery_distance_km} km, handling ₹${updated.handling_fee})`
+    );
+
+    res.json({ message: 'Delivery settings updated successfully.', settings: updated });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Public minimal platform status
 app.get('/api/settings/platform', async (req: Request, res: Response) => {
   try {
     const settings = await settingsRepo.getPlatformSettings();
@@ -1110,7 +1039,6 @@ app.get('/api/settings/platform', async (req: Request, res: Response) => {
   }
 });
 
-// Admin-only full Platform Settings & Future Monetization Architecture controls
 app.get('/api/admin/settings/platform', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const settings = await settingsRepo.getPlatformSettings();
@@ -1127,37 +1055,9 @@ app.put('/api/admin/settings/platform', requireAuth, requireRole(['admin']), asy
       support_phone,
       support_email,
       city,
-      require_store_approval,
-      store_visibility_rule,
       service_available,
-      maintenance_message,
-      monetization_enabled,
-      subscriptions_enabled,
-      featured_stores_enabled,
-      store_ads_enabled,
-      admob_enabled,
-      adsense_enabled
+      maintenance_message
     } = req.body;
-
-    if (
-      store_visibility_rule !== undefined &&
-      !['approved_active_valid_location', 'approved_active_open_only'].includes(store_visibility_rule)
-    ) {
-      return res.status(400).json({ error: 'Invalid store visibility rule.' });
-    }
-
-    if (
-      monetization_enabled === true ||
-      subscriptions_enabled === true ||
-      featured_stores_enabled === true ||
-      store_ads_enabled === true ||
-      admob_enabled === true ||
-      adsense_enabled === true
-    ) {
-      return res.status(400).json({
-        error: 'Monetization, subscriptions, featured store fees, and ad networks are permanently disabled on this platform.'
-      });
-    }
 
     const updated = await settingsRepo.updatePlatformSettings({
       ...(platform_name !== undefined && String(platform_name).trim()
@@ -1166,18 +1066,10 @@ app.put('/api/admin/settings/platform', requireAuth, requireRole(['admin']), asy
       ...(support_phone !== undefined ? { support_phone: String(support_phone).trim().slice(0, 20) } : {}),
       ...(support_email !== undefined ? { support_email: String(support_email).trim().slice(0, 120) } : {}),
       ...(city !== undefined && String(city).trim() ? { city: String(city).trim().slice(0, 120) } : {}),
-      ...(require_store_approval !== undefined ? { require_store_approval: Boolean(require_store_approval) } : {}),
-      ...(store_visibility_rule !== undefined ? { store_visibility_rule } : {}),
       ...(service_available !== undefined ? { service_available: Boolean(service_available) } : {}),
       ...(maintenance_message !== undefined
         ? { maintenance_message: String(maintenance_message).trim().slice(0, 300) }
-        : {}),
-      monetization_enabled: false,
-      subscriptions_enabled: false,
-      featured_stores_enabled: false,
-      store_ads_enabled: false,
-      admob_enabled: false,
-      adsense_enabled: false
+        : {})
     });
 
     await logAudit(
@@ -1186,7 +1078,7 @@ app.put('/api/admin/settings/platform', requireAuth, requireRole(['admin']), asy
       'PLATFORM_SETTINGS_UPDATED',
       'settings',
       'platform_config',
-      `Updated platform settings: service_available=${updated.service_available}, require_approval=${updated.require_store_approval}, visibility=${updated.store_visibility_rule}`
+      `Updated S Kirana platform settings: service_available=${updated.service_available}`
     );
 
     res.json({ message: 'Platform settings updated successfully.', settings: updated });
@@ -1195,14 +1087,56 @@ app.put('/api/admin/settings/platform', requireAuth, requireRole(['admin']), asy
   }
 });
 
+// Live Distance-Based Delivery Fee Quote from S Kirana Dark Store
+app.post('/api/delivery/calculate-fee', async (req: Request, res: Response) => {
+  try {
+    const cLat = Number(req.body?.customer_lat);
+    const cLng = Number(req.body?.customer_lng);
+    const subtotalRaw = req.body?.subtotal;
+    const subtotal = subtotalRaw !== undefined && subtotalRaw !== null && Number.isFinite(Number(subtotalRaw))
+      ? Number(subtotalRaw)
+      : undefined;
+    if (!isValidCoordinate(cLat, cLng)) {
+      return res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
+    }
 
-app.post('/api/delivery/calculate-fee', (req: Request, res: Response) => {
-  return res.status(410).json({
-    error: 'Central warehouse delivery fee calculation is retired. Use /api/stores/:id/delivery-quote instead.'
-  });
+    const settings = await settingsRepo.getDeliverySettings();
+    const road = await calculateRoadDistanceKm(settings.warehouse_lat, settings.warehouse_lng, cLat, cLng);
+    const deliverable =
+      settings.max_delivery_distance_km <= 0 || road.distance_km <= settings.max_delivery_distance_km;
+    const feeResult = calculateTieredDeliveryFee(road.distance_km, settings, subtotal);
+    const freeDeliveryApplied =
+      deliverable &&
+      settings.free_delivery_threshold > 0 &&
+      typeof subtotal === 'number' &&
+      subtotal >= settings.free_delivery_threshold;
+
+    res.json({
+      deliverable,
+      distance_km: road.distance_km,
+      duration_mins: road.duration_mins,
+      distance_source: road.source,
+      delivery_fee: deliverable ? feeResult.delivery_fee : 0,
+      handling_fee: Math.max(0, Number(settings.handling_fee || 0)),
+      min_order_amount: Math.max(0, Number(settings.min_order_amount || 0)),
+      free_delivery_threshold: Math.max(0, Number(settings.free_delivery_threshold || 0)),
+      free_delivery_applied: freeDeliveryApplied,
+      max_delivery_distance_km: settings.max_delivery_distance_km,
+      pricing_mode: settings.delivery_pricing_mode,
+      matched_slab_label: feeResult.matched_slab_label,
+      warehouse_lat: settings.warehouse_lat,
+      warehouse_lng: settings.warehouse_lng,
+      warehouse_address: settings.warehouse_address,
+      reason: deliverable
+        ? undefined
+        : `Your selected location is ${road.distance_km.toFixed(2)} km away, which is beyond S Kirana's ${settings.max_delivery_distance_km} km delivery zone.`
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || 'Failed to compute delivery distance fee.' });
+  }
 });
 
-// OpenStreetMap Nominatim + Photon location search (supports local landmarks, chowks, roads & nearby areas)
+// OpenStreetMap Nominatim + Photon location search
 app.get('/api/locations/search', locationLookupLimiter, async (req: Request, res: Response) => {
   try {
     const q = String(req.query.q || '').trim();
@@ -1238,14 +1172,80 @@ app.get('/api/locations/reverse', locationLookupLimiter, async (req: Request, re
   }
 });
 
-// Retired central warehouse delivery slots (stores manage delivery & pickup directly)
-app.all(['/api/delivery-slots', '/api/admin/delivery-slots', '/api/admin/delivery-slots/:id'], (req: Request, res: Response) => {
-  return res.status(410).json({
-    error: 'Central delivery slots have been retired. Orders use store-managed delivery or store pickup.'
-  });
+// Delivery Slots (Public Active List + Admin CRUD)
+app.get('/api/delivery-slots', async (_req: Request, res: Response) => {
+  try {
+    const slots = await deliverySlotsRepo.list();
+    res.json(slots);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
 });
 
-// Public Customer Catalog (ALWAYS strips wholesale purchase cost, margins, and supplier details)
+app.get('/api/admin/delivery-slots', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const snap = await getDocs(collection(firestoreDb, 'delivery_slots'));
+    const slots = snap.docs
+      .map(d => d.data() as any)
+      .sort((a, b) => (a.display_order || 0) - (b.display_order || 0) || a.id - b.id);
+    res.json(slots);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/admin/delivery-slots', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { name, time_window, max_orders_per_slot, display_order } = req.body || {};
+    if (!name?.trim() || !time_window?.trim()) {
+      return res.status(400).json({ error: 'Slot name and time window are required.' });
+    }
+    const created = await deliverySlotsRepo.create({
+      name: String(name).trim().slice(0, 80),
+      time_window: String(time_window).trim().slice(0, 80),
+      max_orders_per_slot: Math.max(1, Number(max_orders_per_slot) || 30),
+      display_order: Number(display_order) || 10,
+      is_active: true
+    });
+    await logAudit(req.user!.id, 'admin', 'DELIVERY_SLOT_CREATED', 'delivery_slots', created.id, `Created delivery slot "${created.name}"`);
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/admin/delivery-slots/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const { name, time_window, max_orders_per_slot, display_order, is_active } = req.body || {};
+    const updated = await deliverySlotsRepo.update(id, {
+      ...(name !== undefined && String(name).trim() ? { name: String(name).trim().slice(0, 80) } : {}),
+      ...(time_window !== undefined && String(time_window).trim() ? { time_window: String(time_window).trim().slice(0, 80) } : {}),
+      ...(max_orders_per_slot !== undefined ? { max_orders_per_slot: Math.max(1, Number(max_orders_per_slot) || 30) } : {}),
+      ...(display_order !== undefined ? { display_order: Number(display_order) } : {}),
+      ...(is_active !== undefined ? { is_active: Boolean(is_active) } : {})
+    });
+    if (!updated) return res.status(404).json({ error: 'Delivery slot not found.' });
+    await logAudit(req.user!.id, 'admin', 'DELIVERY_SLOT_UPDATED', 'delivery_slots', id, `Updated slot "${updated.name}"`);
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/admin/delivery-slots/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const ok = await deliverySlotsRepo.deactivate(id);
+    if (!ok) return res.status(404).json({ error: 'Delivery slot not found.' });
+    await logAudit(req.user!.id, 'admin', 'DELIVERY_SLOT_DELETED', 'delivery_slots', id, `Deactivated delivery slot #${id}`);
+    res.json({ message: 'Delivery slot deactivated.' });
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+// Public S Kirana Catalog (ALWAYS strips wholesale purchase cost, margins, and supplier details)
 app.get('/api/products', async (req: Request, res: Response) => {
   try {
     const { category, search, in_stock } = req.query;
@@ -1265,11 +1265,7 @@ app.get('/api/products/:id', async (req: Request, res: Response) => {
   try {
     const id = parseInt(req.params.id, 10);
     const product = await productsRepo.findById(id);
-    if (!product || product.is_deleted || product.is_active === false || !product.store_id || product.store_id <= 0) {
-      return res.status(404).json({ error: 'Product not found.' });
-    }
-    const store = await storesRepo.findById(product.store_id);
-    if (!store || store.approval_status !== 'approved' || store.is_active === false) {
+    if (!product || product.is_deleted || product.is_active === false) {
       return res.status(404).json({ error: 'Product not found.' });
     }
     res.json(sanitizeProductForCustomer(product));
@@ -1278,7 +1274,7 @@ app.get('/api/products/:id', async (req: Request, res: Response) => {
   }
 });
 
-// Admin Store Product Catalog Overview (Hyperlocal stores only, no central warehouse/wholesale)
+// Admin Full Product Catalog (Includes wholesale purchase cost, profit margins & supplier metadata)
 app.get('/api/admin/products', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { category, search, in_stock } = req.query;
@@ -1287,7 +1283,7 @@ app.get('/api/admin/products', requireAuth, requireRole(['admin']), async (req: 
       search: search as string,
       in_stock: in_stock === 'true',
       includeInactive: true,
-      includeWholesale: false
+      includeWholesale: true
     });
     res.json(products);
   } catch (err: any) {
@@ -1295,13 +1291,306 @@ app.get('/api/admin/products', requireAuth, requireRole(['admin']), async (req: 
   }
 });
 
-// Admin Product Moderation: Enable / Disable or Delete Store Products
+app.post('/api/products', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const {
+      category_id,
+      name,
+      brand,
+      unit,
+      price,
+      mrp,
+      purchase_cost,
+      stock,
+      supplier_id,
+      image_url,
+      description,
+      is_active,
+      product_type,
+      min_order_qty,
+      max_order_qty,
+      pricing_slabs
+    } = req.body || {};
+
+    if (!name?.trim() || !unit?.trim() || price === undefined || price === null || price === '') {
+      return res.status(400).json({ error: 'Product name, unit, and selling price are required.' });
+    }
+
+    const catId = Number(category_id || 1);
+    const categoryDoc = await categoriesRepo.findById(catId);
+    if (!categoryDoc) {
+      return res.status(400).json({ error: 'Selected category does not exist.' });
+    }
+
+    const numPrice = Number(price);
+    const hasMrp = mrp !== undefined && mrp !== null && mrp !== '';
+    const numMrp = hasMrp ? Number(mrp) : numPrice;
+    const numPurchaseCost =
+      purchase_cost !== undefined && purchase_cost !== null && purchase_cost !== ''
+        ? Number(purchase_cost)
+        : Math.round(numPrice * 0.82 * 100) / 100;
+    const rawStock = stock !== undefined && stock !== null && stock !== '' ? Number(stock) : 0;
+
+    if (!Number.isFinite(numPrice) || numPrice < 0) {
+      return res.status(400).json({ error: 'Selling price must be 0 or greater.' });
+    }
+    if (!Number.isFinite(numMrp) || numMrp < numPrice) {
+      return res.status(400).json({ error: 'MRP must be greater than or equal to selling price.' });
+    }
+    if (!Number.isFinite(numPurchaseCost) || numPurchaseCost < 0) {
+      return res.status(400).json({ error: 'Purchase cost cannot be negative.' });
+    }
+    if (!Number.isFinite(rawStock) || rawStock < 0) {
+      return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
+    }
+
+    const numStock = Math.round(rawStock * 100) / 100;
+    const discount = numMrp > numPrice && numMrp > 0 ? Math.round(((numMrp - numPrice) / numMrp) * 100) : 0;
+    const resolvedType = normalizeProductType(product_type, String(unit).trim());
+
+    const nextMinOrderQty =
+      min_order_qty === undefined || min_order_qty === null || min_order_qty === ''
+        ? 1
+        : Number(min_order_qty);
+    const nextMaxOrderQty =
+      max_order_qty === undefined || max_order_qty === null || max_order_qty === ''
+        ? null
+        : Number(max_order_qty);
+
+    if (!Number.isFinite(nextMinOrderQty) || nextMinOrderQty <= 0) {
+      return res.status(400).json({ error: 'Minimum order quantity must be greater than 0.' });
+    }
+    if (resolvedType === 'packaged' && !Number.isInteger(nextMinOrderQty)) {
+      return res.status(400).json({ error: 'Minimum order quantity must be a whole number for packaged items.' });
+    }
+    if (nextMaxOrderQty !== null) {
+      if (!Number.isFinite(nextMaxOrderQty) || nextMaxOrderQty <= 0 || nextMaxOrderQty < nextMinOrderQty) {
+        return res.status(400).json({ error: 'Maximum order quantity must be valid and >= minimum order quantity.' });
+      }
+    }
+
+    let validSlabs: any[] = [];
+    if (pricing_slabs !== undefined) {
+      const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
+      if (!slabCheck.valid) {
+        return res.status(400).json({ error: slabCheck.error });
+      }
+      validSlabs = slabCheck.slabs;
+    }
+
+    const cleanImageUrl = image_url ? sanitizeImageValue(image_url) : null;
+    if (cleanImageUrl) {
+      await storeImagesRepo.findOrCreate(0, cleanImageUrl).catch(() => {});
+    }
+
+    const created = await productsRepo.create({
+      category_id: catId,
+      store_id: null,
+      store_name: 'S Kirana',
+      name: String(name).trim(),
+      brand: brand ? String(brand).trim().slice(0, 80) : null,
+      unit: String(unit).trim(),
+      price: numPrice,
+      mrp: numMrp,
+      purchase_cost: numPurchaseCost,
+      discount_percent: discount,
+      stock: numStock,
+      supplier_id: supplier_id ? Number(supplier_id) : null,
+      image_url: cleanImageUrl,
+      description: description ? String(description).trim() : null,
+      product_type: resolvedType,
+      min_order_qty: nextMinOrderQty,
+      max_order_qty: nextMaxOrderQty,
+      pricing_slabs: validSlabs,
+      is_active: numStock <= 0 ? false : is_active !== undefined ? Boolean(is_active) : true,
+      created_at: new Date().toISOString()
+    });
+
+    await logAudit(req.user!.id, 'admin', 'PRODUCT_CREATED', 'products', created.id, `Created product "${created.name}" (₹${created.price}, stock ${created.stock})`);
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/products/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const existing = await productsRepo.findById(id);
+    if (!existing || existing.is_deleted) {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
+
+    const {
+      category_id,
+      name,
+      brand,
+      unit,
+      price,
+      mrp,
+      purchase_cost,
+      stock,
+      supplier_id,
+      image_url,
+      description,
+      is_active,
+      product_type,
+      min_order_qty,
+      max_order_qty,
+      pricing_slabs
+    } = req.body || {};
+
+    let resolvedCategoryPatch: Record<string, any> = {};
+    if (category_id !== undefined) {
+      const nextCatId = Number(category_id);
+      const categoryDoc = await categoriesRepo.findById(nextCatId);
+      if (!categoryDoc) {
+        return res.status(400).json({ error: 'Selected category does not exist.' });
+      }
+      resolvedCategoryPatch = { category_id: nextCatId };
+    }
+
+    const numPrice = price !== undefined ? Number(price) : Number(existing.price);
+    const hasExplicitMrp = mrp !== undefined && mrp !== null && mrp !== '';
+    const numMrp = hasExplicitMrp ? Number(mrp) : Math.max(Number(existing.mrp ?? numPrice), numPrice);
+    const numPurchaseCost =
+      purchase_cost !== undefined && purchase_cost !== null && purchase_cost !== ''
+        ? Number(purchase_cost)
+        : Number(existing.purchase_cost || 0);
+    const rawStock = stock !== undefined ? Number(stock) : Number(existing.stock);
+
+    if (!Number.isFinite(numPrice) || numPrice < 0) return res.status(400).json({ error: 'Invalid selling price.' });
+    if (!Number.isFinite(numMrp) || numMrp < numPrice) return res.status(400).json({ error: 'MRP cannot be less than selling price.' });
+    if (!Number.isFinite(numPurchaseCost) || numPurchaseCost < 0) return res.status(400).json({ error: 'Purchase cost cannot be negative.' });
+    if (!Number.isFinite(rawStock) || rawStock < 0) return res.status(400).json({ error: 'Stock cannot be negative.' });
+
+    const numStock = Math.round(rawStock * 100) / 100;
+    if (numStock <= 0 && is_active === true) {
+      return res.status(400).json({ error: 'Cannot mark a product with 0 stock as active.' });
+    }
+
+    let resolvedIsActive: boolean;
+    if (numStock <= 0) resolvedIsActive = false;
+    else if (is_active !== undefined) resolvedIsActive = Boolean(is_active);
+    else if (existing.stock <= 0 && numStock > 0) resolvedIsActive = true;
+    else resolvedIsActive = existing.is_active !== false;
+
+    const discount = numMrp > numPrice && numMrp > 0 ? Math.round(((numMrp - numPrice) / numMrp) * 100) : 0;
+    const resolvedType = product_type !== undefined
+      ? normalizeProductType(product_type, unit ? String(unit).trim() : existing.unit)
+      : normalizeProductType(existing.product_type, existing.unit);
+
+    const nextMinOrderQty =
+      min_order_qty !== undefined
+        ? (min_order_qty === null || min_order_qty === '' ? 1 : Number(min_order_qty))
+        : Number(existing.min_order_qty || 1);
+    const nextMaxOrderQty =
+      max_order_qty !== undefined
+        ? (max_order_qty === null || max_order_qty === '' ? null : Number(max_order_qty))
+        : (existing.max_order_qty ?? null);
+
+    let slabsPatch: Record<string, any> = {};
+    if (pricing_slabs !== undefined) {
+      const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
+      if (!slabCheck.valid) return res.status(400).json({ error: slabCheck.error });
+      slabsPatch = { pricing_slabs: slabCheck.slabs };
+    }
+
+    const cleanImageUrl = image_url !== undefined ? (image_url ? sanitizeImageValue(image_url) : null) : existing.image_url;
+    if (cleanImageUrl && image_url !== undefined) {
+      await storeImagesRepo.findOrCreate(0, cleanImageUrl).catch(() => {});
+    }
+
+    const updated = await productsRepo.update(id, {
+      ...resolvedCategoryPatch,
+      ...(name !== undefined && String(name).trim() ? { name: String(name).trim() } : {}),
+      ...(brand !== undefined ? { brand: brand ? String(brand).trim().slice(0, 80) : null } : {}),
+      ...(unit !== undefined && String(unit).trim() ? { unit: String(unit).trim() } : {}),
+      ...(price !== undefined ? { price: numPrice } : {}),
+      ...(mrp !== undefined || price !== undefined ? { mrp: numMrp } : {}),
+      ...(purchase_cost !== undefined ? { purchase_cost: numPurchaseCost } : {}),
+      ...(supplier_id !== undefined ? { supplier_id: supplier_id ? Number(supplier_id) : null } : {}),
+      discount_percent: discount,
+      ...(stock !== undefined ? { stock: numStock } : {}),
+      image_url: cleanImageUrl,
+      ...(description !== undefined ? { description: description ? String(description).trim() : null } : {}),
+      is_active: resolvedIsActive,
+      product_type: resolvedType,
+      ...(min_order_qty !== undefined ? { min_order_qty: nextMinOrderQty } : {}),
+      ...(max_order_qty !== undefined ? { max_order_qty: nextMaxOrderQty } : {}),
+      ...slabsPatch
+    });
+
+    await logAudit(req.user!.id, 'admin', 'PRODUCT_UPDATED', 'products', id, `Updated product "${updated?.name || existing.name}" (#${id})`);
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/products/:id/stock', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const rawStock = req.body?.stock;
+    if (rawStock === undefined || rawStock === null || rawStock === '') {
+      return res.status(400).json({ error: 'Stock quantity is required.' });
+    }
+    const parsedStock = Number(rawStock);
+    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
+      return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
+    }
+    const newStock = Math.round(parsedStock * 100) / 100;
+    const reason = req.body?.reason ? String(req.body.reason).trim() : 'Admin manual stock adjustment';
+    let updated = await productsRepo.adjustStock(id, newStock, reason, req.user!.id);
+    const nextActive =
+      newStock <= 0
+        ? false
+        : typeof req.body?.is_active === 'boolean'
+        ? req.body.is_active
+        : true;
+    if (updated.is_active !== nextActive) {
+      updated = (await productsRepo.update(id, { is_active: nextActive })) || updated;
+    }
+    await logAudit(req.user!.id, 'admin', 'ADMIN_STOCK_UPDATED', 'products', id, `Adjusted stock for "${updated.name}" to ${newStock}`);
+    res.json(updated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/products/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const existing = await productsRepo.findById(id);
+    if (!existing || existing.is_deleted) {
+      return res.status(404).json({ error: 'Product not found.' });
+    }
+    const referencedInOrders = await productsRepo.isProductReferencedInOrders(id);
+    await productsRepo.softDelete(id);
+    await logAudit(req.user!.id, 'admin', 'PRODUCT_DELETED', 'products', id, `Removed product "${existing.name}" (#${id})`);
+    res.json({
+      message: referencedInOrders
+        ? 'Product is linked to existing orders and has been safely deactivated while preserving order history.'
+        : 'Product deleted successfully.',
+      referenced_in_orders: referencedInOrders
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.get('/api/admin/inventory-logs', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const logs = await productsRepo.listInventoryLogs(60);
+    res.json(logs);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
 app.put('/api/admin/products/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const id = parseInt(req.params.id, 10);
-    if (!Number.isFinite(id)) {
-      return res.status(400).json({ error: 'Invalid product ID.' });
-    }
     const { is_active, reason } = req.body || {};
     if (typeof is_active !== 'boolean') {
       return res.status(400).json({ error: 'is_active boolean is required.' });
@@ -1311,24 +1600,11 @@ app.put('/api/admin/products/:id/status', requireAuth, requireRole(['admin']), a
     if (!existing || existing.is_deleted) {
       return res.status(404).json({ error: 'Product not found.' });
     }
-
     if (is_active === true && Number(existing.stock) <= 0) {
-      return res.status(400).json({ error: 'Cannot enable a product with 0 stock. Ask the store owner to restock first.' });
+      return res.status(400).json({ error: 'Cannot enable a product with 0 stock. Increase stock first.' });
     }
 
     const updated = await productsRepo.update(id, { is_active });
-    if (existing.store_id) {
-      const store = await storesRepo.findById(existing.store_id);
-      if (store?.owner_id) {
-        await notificationsRepo.create({
-          user_id: store.owner_id,
-          title: is_active ? 'Product Enabled by Admin' : 'Product Disabled by Admin',
-          message: `Admin ${is_active ? 'enabled' : 'disabled'} "${existing.name}" in ${store.name}.${reason ? ` Note: ${String(reason).trim()}` : ''}`,
-          type: 'store'
-        });
-      }
-    }
-
     await logAudit(
       req.user!.id,
       'admin',
@@ -1338,7 +1614,7 @@ app.put('/api/admin/products/:id/status', requireAuth, requireRole(['admin']), a
       `Admin set product "${existing.name}" (#${id}) is_active=${is_active}${reason ? ` (${String(reason).trim()})` : ''}`
     );
 
-    res.json(sanitizeProductForCustomer(updated!));
+    res.json(updated);
   } catch (err: any) {
     res.status(400).json({ error: err?.message || 'Failed to update product status.' });
   }
@@ -1347,45 +1623,53 @@ app.put('/api/admin/products/:id/status', requireAuth, requireRole(['admin']), a
 app.delete('/api/admin/products/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const id = parseInt(req.params.id, 10);
-    if (!Number.isFinite(id)) {
-      return res.status(400).json({ error: 'Invalid product ID.' });
-    }
-
     const existing = await productsRepo.findById(id);
     if (!existing || existing.is_deleted) {
       return res.status(404).json({ error: 'Product not found.' });
     }
-
     const referencedInOrders = await productsRepo.isProductReferencedInOrders(id);
     await productsRepo.softDelete(id);
-
-    if (existing.store_id) {
-      const store = await storesRepo.findById(existing.store_id);
-      if (store?.owner_id) {
-        await notificationsRepo.create({
-          user_id: store.owner_id,
-          title: 'Product Removed by Admin',
-          message: `Admin removed "${existing.name}" from ${store.name} catalog.`,
-          type: 'store'
-        });
-      }
-    }
-
-    await logAudit(
-      req.user!.id,
-      'admin',
-      'ADMIN_PRODUCT_DELETED',
-      'products',
-      id,
-      `Admin removed product "${existing.name}" (#${id})`
-    );
-
+    await logAudit(req.user!.id, 'admin', 'ADMIN_PRODUCT_DELETED', 'products', id, `Admin removed product "${existing.name}" (#${id})`);
     res.json({
       message: referencedInOrders
         ? 'Product is linked to existing orders and has been safely deactivated while preserving order history.'
         : 'Product deleted successfully by Admin.',
       referenced_in_orders: referencedInOrders
     });
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+// Admin Image Library
+app.get('/api/admin/images', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const images = await storeImagesRepo.listByStore(0);
+    res.json(images);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/admin/images', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { image_url } = req.body || {};
+    const cleanUrl = sanitizeImageValue(image_url);
+    if (!cleanUrl) {
+      return res.status(400).json({ error: 'Valid image URL or upload is required.' });
+    }
+    const { asset, deduplicated } = await storeImagesRepo.findOrCreate(0, cleanUrl);
+    res.status(deduplicated ? 200 : 201).json({ ...asset, deduplicated });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/admin/images/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const ok = await storeImagesRepo.deleteForStore(0, String(req.params.id || ''));
+    if (!ok) return res.status(404).json({ error: 'Image not found.' });
+    res.json({ message: 'Image removed from library.' });
   } catch (err: any) {
     res.status(500).json({ error: safeServerError(err) });
   }
@@ -1411,11 +1695,7 @@ app.post('/api/pricing/calculate-cart', async (req: Request, res: Response) => {
     let subtotal = 0;
     let regularSubtotal = 0;
     let totalSavings = 0;
-    let cartStoreId: number | null | undefined = undefined;
-    let storeMixedErrorAdded = false;
-    const checkedStores = new Map<number, StoreDoc | null>();
 
-    // Aggregate duplicate product_id entries so stock & max_order_qty cannot be bypassed via split lines
     const aggregatedItems: Array<{ product_id: number; quantity: number }> = [];
     const aggMap = new Map<number, number>();
     for (const it of items) {
@@ -1464,28 +1744,6 @@ app.post('/api/pricing/calculate-cart', async (req: Request, res: Response) => {
         continue;
       }
 
-      const itemStoreId = product.store_id ? Number(product.store_id) : 0;
-      if (!itemStoreId || itemStoreId <= 0) {
-        errors.push(`"${product.name}" is not linked to an active local store.`);
-      } else {
-        if (cartStoreId === undefined) {
-          cartStoreId = itemStoreId;
-        } else if (cartStoreId !== itemStoreId && !storeMixedErrorAdded) {
-          errors.push('Cart items cannot mix products from different stores.');
-          storeMixedErrorAdded = true;
-        }
-
-        if (!checkedStores.has(itemStoreId)) {
-          checkedStores.set(itemStoreId, await storesRepo.findById(itemStoreId));
-        }
-        const st = checkedStores.get(itemStoreId);
-        if (!st || st.approval_status !== 'approved' || st.is_active === false) {
-          errors.push(`Store for "${product.name}" is currently unavailable.`);
-        } else if (st.is_open === false) {
-          errors.push(`${st.name} is currently closed and not accepting orders.`);
-        }
-      }
-
       const resolved = resolveProductQuantityPricing(product, quantity);
       if (!resolved.valid && resolved.error) {
         errors.push(resolved.error);
@@ -1509,22 +1767,13 @@ app.post('/api/pricing/calculate-cart', async (req: Request, res: Response) => {
   }
 });
 
-// Retired central warehouse product mutations (store owners manage their own store catalogs)
-app.all(['/api/products', '/api/products/:id', '/api/products/:id/stock'], requireAuth, (req: Request, res: Response) => {
-  return res.status(410).json({
-    error: 'Central product management is retired. Store owners manage products directly under /api/store-owner/products.'
-  });
-});
-
 // ----------------------------------------------------
-// Order Management (Business Rules & Transactions)
+// S Kirana Order Management (COD Home Delivery + Dark-Store Workflow)
 // ----------------------------------------------------
 app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const {
       items,
-      store_id,
-      fulfillment_type,
       payment_mode,
       idempotency_key,
       customer_name,
@@ -1549,78 +1798,37 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       return res.status(503).json({
         error:
           platformSettings.maintenance_message ||
-          'Platform ordering is temporarily paused by administrator. Please try again shortly.'
+          'S Kirana ordering is temporarily paused by administrator. Please try again shortly.'
       });
     }
 
-    if (payment_mode !== undefined && !['COD', 'Pay at Store'].includes(payment_mode)) {
-      return res.status(400).json({ error: 'Only Cash on Delivery (COD) and Pay at Store are supported.' });
+    if (payment_mode !== undefined && payment_mode !== 'COD') {
+      return res.status(400).json({ error: 'Only Cash on Delivery (COD) is supported.' });
     }
 
     const cleanPhone = String(customer_phone || req.user!.phone || '').trim().replace(/\D/g, '');
     const recipientName = String(customer_name || req.user!.name || '').trim();
-    const storeId = store_id ? Number(store_id) : 0;
-    const fulfillment: 'delivery' | 'pickup' = fulfillment_type === 'pickup' ? 'pickup' : 'delivery';
-    const resolvedPaymentMode: 'COD' | 'Pay at Store' =
-      fulfillment === 'pickup' ? 'Pay at Store' : 'COD';
+    const address = String(delivery_address || req.user!.address || '').trim();
 
-    if (!storeId || storeId <= 0) {
-      return res.status(400).json({ error: 'Please select an approved local grocery store to place your order.' });
-    }
-
-    const storeDoc = await storesRepo.findById(storeId);
-    if (!storeDoc) {
-      return res.status(404).json({ error: 'Selected grocery store was not found.' });
-    }
-    if (storeDoc.approval_status !== 'approved' || storeDoc.is_active === false) {
-      return res.status(400).json({ error: 'This store is not currently active on FMP Supermart.' });
-    }
-    if (storeDoc.is_open === false) {
-      return res.status(400).json({ error: `${storeDoc.name} is currently closed and not accepting orders.` });
-    }
-    const supportsDelivery = storeDoc.service_type === 'delivery' || storeDoc.service_type === 'both';
-    const supportsPickup = storeDoc.service_type === 'pickup' || storeDoc.service_type === 'both';
-    if (fulfillment === 'delivery' && !supportsDelivery) {
-      return res.status(400).json({ error: `${storeDoc.name} only offers Store Pickup.` });
-    }
-    if (fulfillment === 'pickup' && !supportsPickup) {
-      return res.status(400).json({ error: `${storeDoc.name} only offers Home Delivery.` });
-    }
-
-    const address =
-      fulfillment === 'pickup'
-        ? `Store Pickup: ${storeDoc.name}, ${storeDoc.address}`
-        : String(delivery_address || req.user!.address || '').trim();
-
-    if (!recipientName || cleanPhone.length < 10 || !address || (fulfillment === 'delivery' && address.length < 5)) {
+    if (!recipientName || cleanPhone.length < 10 || !address || address.length < 5) {
       return res.status(400).json({ error: 'Recipient name, valid 10-digit mobile number, and complete delivery address are mandatory.' });
     }
 
+    const deliverySettings = await settingsRepo.getDeliverySettings();
     let cLat = Number(customer_lat);
     let cLng = Number(customer_lng);
-    let road: { distance_km: number; duration_mins: number | null; source: 'osrm' | 'haversine_fallback' };
-    let pickupCode: string | null = null;
-
-    if (fulfillment === 'pickup') {
-      if (!isValidCoordinate(cLat, cLng)) {
-        cLat = storeDoc.lat;
-        cLng = storeDoc.lng;
-      }
-      road = { distance_km: 0, duration_mins: null, source: 'osrm' };
-      pickupCode = generatePickupCode();
-    } else {
-      if (!isValidCoordinate(cLat, cLng)) {
-        return res.status(400).json({ error: 'Please pin your delivery location on the map to calculate delivery distance and charges.' });
-      }
-      road = await calculateRoadDistanceKm(storeDoc.lat, storeDoc.lng, cLat, cLng);
-      if (storeDoc.delivery_radius_km > 0 && road.distance_km > storeDoc.delivery_radius_km) {
-        return res.status(400).json({
-          error: `Delivery unavailable beyond ${storeDoc.delivery_radius_km} km for ${storeDoc.name}. Your location is ${road.distance_km} km away.`
-        });
-      }
+    if (!isValidCoordinate(cLat, cLng)) {
+      return res.status(400).json({ error: 'Please pin your delivery location on the map to calculate delivery distance and charges.' });
     }
 
-    // Short-window identical fingerprint duplicate guard (in addition to atomic Firestore idempotency_key lock)
+    const road = await calculateRoadDistanceKm(deliverySettings.warehouse_lat, deliverySettings.warehouse_lng, cLat, cLng);
+    if (deliverySettings.max_delivery_distance_km > 0 && road.distance_km > deliverySettings.max_delivery_distance_km) {
+      return res.status(400).json({
+        error: `Delivery unavailable beyond ${deliverySettings.max_delivery_distance_km} km from S Kirana store. Your location is ${road.distance_km} km away.`
+      });
+    }
+
+    // Short-window identical fingerprint duplicate guard
     const requestSig = items
       .map((i: any) => `${Number(i.product_id)}:${Number(i.quantity)}`)
       .sort()
@@ -1632,9 +1840,7 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       return (
         orderAgeMs >= 0 &&
         orderAgeMs < 5000 &&
-        o.delivery_address === address &&
-        (o.store_id ?? null) === storeId &&
-        (o.fulfillment_type || 'delivery') === fulfillment
+        o.delivery_address === address
       );
     });
     const itemsMapForDup =
@@ -1657,18 +1863,15 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
         customerId: req.user!.id,
         customerName: recipientName,
         customerPhone: cleanPhone,
-        storeId: storeDoc.id,
-        fulfillmentType: fulfillment,
-        paymentMode: resolvedPaymentMode,
+        paymentMode: 'COD',
         idempotencyKey: idempotency_key ? String(idempotency_key) : null,
-        pickupCode,
         address,
-        landmark: landmark || storeDoc.landmark || storeDoc.city || '',
-        pincode: pincode || storeDoc.pincode || '',
+        landmark: landmark || '',
+        pincode: pincode || '',
         deliveryType: delivery_type === 'scheduled' ? 'scheduled' : 'immediate',
         scheduledDate: scheduled_date || (delivery_type === 'scheduled' ? 'Today' : 'Immediate Express'),
-        timeSlot: time_slot || (fulfillment === 'pickup' ? 'Store Pickup' : delivery_type === 'scheduled' ? '09:00 AM - 12:00 PM' : 'Within 45-60 mins'),
-        tipAmount: 0,
+        timeSlot: time_slot || (delivery_type === 'scheduled' ? '09:00 AM - 12:00 PM' : 'Within 45-60 mins'),
+        tipAmount: Number(tip_amount) || 0,
         customerLat: cLat,
         customerLng: cLng,
         distanceKm: road.distance_km,
@@ -1685,15 +1888,13 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       'ORDER_PLACED',
       'orders',
       created.order.id,
-      `Order ${created.order.order_number} placed for ₹${created.order.total_amount} (${fulfillment}, ${created.order.distance_km} km, delivery ₹${created.order.delivery_fee})`
+      `Order ${created.order.order_number} placed for ₹${created.order.total_amount} (${created.order.distance_km} km, delivery ₹${created.order.delivery_fee})`
     );
 
     res.status(201).json({
       message: 'Order placed successfully!',
       order: {
         ...created.order,
-        store_address: storeDoc?.address || null,
-        store_delivery_info: storeDoc?.delivery_info || null,
         items: created.items
       }
     });
@@ -1712,43 +1913,29 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
   }
 });
 
-// Get orders list (Role-filtered, PII-masked for Admin, pickup_code hidden from Store Owner & Admin)
+// Get orders list (Customer sees own orders + delivery_otp; Admin sees all orders with delivery_otp hidden; Rider sees assigned)
 app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    if (req.user!.role === 'rider') {
-      return res.status(410).json({ error: 'Platform delivery rider accounts have been retired.' });
-    }
-
     let orders: OrderDoc[] = [];
     if (req.user!.role === 'customer') {
       orders = await ordersRepo.list({ customer_id: req.user!.id });
-    } else if (req.user!.role === 'store_owner') {
-      const myStore = await storesRepo.findByOwnerId(req.user!.id);
-      orders = myStore ? await ordersRepo.list({ store_id: myStore.id }) : [];
+    } else if (req.user!.role === 'rider') {
+      orders = await ordersRepo.list({ rider_id: req.user!.id });
     } else if (req.user!.role === 'admin') {
       orders = await ordersRepo.list();
     } else {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
-    const [itemsMap, storesList] = await Promise.all([
-      orders.length > 0 ? ordersRepo.listItemsForOrders(orders.map(o => o.id)) : Promise.resolve(new Map()),
-      orders.some(o => o.store_id) ? storesRepo.listAll() : Promise.resolve([])
-    ]);
-    const storeMap = new Map(storesList.map(s => [s.id, s]));
+    const itemsMap =
+      orders.length > 0 ? await ordersRepo.listItemsForOrders(orders.map(o => o.id)) : new Map();
 
     const sanitized = orders.map(o => {
       const isCustomerOwner = req.user!.role === 'customer' && o.customer_id === req.user!.id;
-      const isAdmin = req.user!.role === 'admin';
-      const st = o.store_id ? storeMap.get(o.store_id) : null;
       return {
         ...o,
-        customer_phone: isAdmin ? maskPhone(o.customer_phone) : o.customer_phone,
-        delivery_address: isAdmin ? maskAddress(o.delivery_address) : o.delivery_address,
-        store_address: st?.address || null,
-        store_delivery_info: st?.delivery_info || null,
-        delivery_otp: undefined,
-        pickup_code: isCustomerOwner && o.fulfillment_type === 'pickup' ? o.pickup_code : undefined,
+        delivery_otp: isCustomerOwner ? o.delivery_otp : undefined,
+        pickup_code: undefined,
         items: itemsMap.get(o.id) || []
       };
     });
@@ -1762,10 +1949,6 @@ app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res: Respo
 // Single order details with items
 app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    if (req.user!.role === 'rider') {
-      return res.status(410).json({ error: 'Platform delivery rider accounts have been retired.' });
-    }
-
     const id = parseInt(req.params.id, 10);
     const { order, items } = await ordersRepo.findById(id);
 
@@ -1776,27 +1959,19 @@ app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res: R
     if (req.user!.role === 'customer' && order.customer_id !== req.user!.id) {
       return res.status(403).json({ error: 'Access denied.' });
     }
-    if (req.user!.role === 'store_owner') {
-      const myStore = await storesRepo.findByOwnerId(req.user!.id);
-      if (!myStore || order.store_id !== myStore.id) {
-        return res.status(403).json({ error: 'Access denied.' });
-      }
-    } else if (req.user!.role !== 'customer' && req.user!.role !== 'admin') {
+    if (req.user!.role === 'rider' && order.rider_id !== req.user!.id) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    if (!['customer', 'rider', 'admin'].includes(req.user!.role)) {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
-    const st = order.store_id ? await storesRepo.findById(order.store_id) : null;
     const isCustomerOwner = req.user!.role === 'customer' && order.customer_id === req.user!.id;
-    const isAdmin = req.user!.role === 'admin';
 
     res.json({
       ...order,
-      customer_phone: isAdmin ? maskPhone(order.customer_phone) : order.customer_phone,
-      delivery_address: isAdmin ? maskAddress(order.delivery_address) : order.delivery_address,
-      store_address: st?.address || null,
-      store_delivery_info: st?.delivery_info || null,
-      delivery_otp: undefined,
-      pickup_code: isCustomerOwner && order.fulfillment_type === 'pickup' ? order.pickup_code : undefined,
+      delivery_otp: isCustomerOwner ? order.delivery_otp : undefined,
+      pickup_code: undefined,
       items
     });
   } catch (err: any) {
@@ -1820,12 +1995,7 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthenticatedRequest
     if (req.user!.role === 'customer' && order.customer_id !== req.user!.id) {
       return res.status(403).json({ error: 'You cannot cancel another customer’s order.' });
     }
-    if (req.user!.role === 'store_owner') {
-      const myStore = await storesRepo.findByOwnerId(req.user!.id);
-      if (!myStore || order.store_id !== myStore.id) {
-        return res.status(403).json({ error: 'You cannot cancel an order belonging to another store.' });
-      }
-    } else if (req.user!.role !== 'customer' && req.user!.role !== 'admin') {
+    if (req.user!.role !== 'customer' && req.user!.role !== 'admin') {
       return res.status(403).json({ error: 'Access denied.' });
     }
 
@@ -1838,40 +2008,272 @@ app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthenticatedRequest
     );
 
     await logAudit(req.user!.id, req.user!.role, 'ORDER_CANCELLED', 'orders', id, `Cancelled order #${cancelledOrder.order_number}`);
-    res.json({ message: 'Order cancelled and stock restored successfully.', order: cancelledOrder });
+    res.json({ message: 'Order cancelled and stock restored successfully.', order: { ...cancelledOrder, delivery_otp: undefined } });
   } catch (err: any) {
     res.status(400).json({ error: err.message });
   }
 });
 
-// Retired central warehouse order lifecycle & platform rider fleet management routes
-app.all(
-  [
-    '/api/orders/:id/status',
-    '/api/orders/:id/assign-rider',
-    '/api/orders/:id/delivery-fee',
-    '/api/orders/:id/dispatch',
-    '/api/admin/riders',
-    '/api/admin/riders/:id',
-    '/api/admin/riders/:id/reset-password'
-  ],
-  requireAuth,
-  (req: Request, res: Response) => {
-    return res.status(410).json({
-      error: 'Platform rider fleet and central order fulfillment have been retired. Store owners manage order fulfillment directly.'
-    });
+const ALLOWED_ADMIN_ORDER_TRANSITIONS: Record<string, string[]> = {
+  placed: ['confirmed', 'packed', 'dispatched', 'cancelled'],
+  confirmed: ['packed', 'dispatched', 'cancelled'],
+  packed: ['dispatched', 'cancelled'],
+  dispatched: ['delivered', 'cancelled'],
+  delivered: [],
+  cancelled: []
+};
+
+app.put('/api/orders/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const { status, rejection_reason } = req.body || {};
+    if (!['confirmed', 'packed', 'dispatched', 'delivered', 'cancelled'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid order status.' });
+    }
+
+    const { order } = await ordersRepo.findById(id);
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+
+    const allowedNext = ALLOWED_ADMIN_ORDER_TRANSITIONS[order.status] || [];
+    if (!allowedNext.includes(status)) {
+      return res.status(400).json({
+        error: `Invalid order status transition from "${order.status}" to "${status}".`
+      });
+    }
+
+    if (status === 'cancelled') {
+      const adminUsers = await usersRepo.listAdmins();
+      const cancelled = await ordersRepo.cancelOrderTransactional(
+        id,
+        rejection_reason?.trim() || 'Cancelled by S Kirana Admin',
+        { id: req.user!.id, name: req.user!.name, role: 'admin' },
+        adminUsers
+      );
+      await logAudit(req.user!.id, 'admin', 'ORDER_CANCELLED', 'orders', id, `Admin cancelled order #${order.order_number}`);
+      return res.json({ ...cancelled, delivery_otp: undefined });
+    }
+
+    if (status === 'dispatched') {
+      if (!order.rider_id) {
+        return res.status(400).json({ error: 'Please assign a delivery boy before dispatching this order.' });
+      }
+      const otp = order.delivery_otp || generateDeliveryOTP();
+      const updated = await ordersRepo.dispatchWithOtp(id, otp);
+      await logAudit(req.user!.id, 'admin', 'ORDER_DISPATCHED', 'orders', id, `Dispatched order #${order.order_number}`);
+      return res.json({ ...updated, delivery_otp: undefined });
+    }
+
+    const extra =
+      status === 'delivered'
+        ? {
+            payment_status: 'paid' as const,
+            cod_collected: true,
+            cod_collected_at: new Date().toISOString()
+          }
+        : undefined;
+
+    const updated = await ordersRepo.updateStatus(id, status, extra, );
+    if (updated) {
+      await logAudit(req.user!.id, 'admin', 'ORDER_STATUS_UPDATED', 'orders', id, `Updated order #${order.order_number} to ${status}`);
+    }
+    res.json(updated ? { ...updated, delivery_otp: undefined } : updated);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
   }
-);
+});
+
+app.put('/api/orders/:id/assign-rider', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const riderId = parseInt(req.body?.rider_id, 10);
+    if (!Number.isFinite(riderId) || riderId <= 0) {
+      return res.status(400).json({ error: 'Valid delivery partner ID is required.' });
+    }
+    const rider = await usersRepo.findById(riderId);
+    if (!rider || rider.role !== 'rider' || rider.is_active === false) {
+      return res.status(404).json({ error: 'Active delivery partner not found.' });
+    }
+    const updated = await ordersRepo.assignRider(id, { id: rider.id, name: rider.name, phone: rider.phone });
+    if (!updated) {
+      return res.status(404).json({ error: 'Order not found.' });
+    }
+    await logAudit(req.user!.id, 'admin', 'ORDER_RIDER_ASSIGNED', 'orders', id, `Assigned delivery boy ${rider.name} to order #${updated.order_number}`);
+    res.json({ ...updated, delivery_otp: undefined });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/orders/:id/delivery-fee', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const fee = Number(req.body?.delivery_fee);
+    if (!Number.isFinite(fee) || fee < 0) {
+      return res.status(400).json({ error: 'Delivery fee must be a valid non-negative number.' });
+    }
+    const updated = await ordersRepo.updateDeliveryFee(id, Math.round(fee * 100) / 100);
+    if (!updated) {
+      return res.status(404).json({ error: 'Order not found.' });
+    }
+    await logAudit(req.user!.id, 'admin', 'ORDER_DELIVERY_FEE_UPDATED', 'orders', id, `Overrode delivery fee on order #${updated.order_number} to ₹${updated.delivery_fee}`);
+    res.json({ ...updated, delivery_otp: undefined });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/orders/:id/dispatch', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const riderIdRaw = req.body?.rider_id;
+    const { order } = await ordersRepo.findById(id);
+    if (!order) return res.status(404).json({ error: 'Order not found.' });
+    if (order.status === 'delivered' || order.status === 'cancelled') {
+      return res.status(400).json({ error: `Cannot dispatch an order that is already ${order.status}.` });
+    }
+
+    if (riderIdRaw !== undefined && riderIdRaw !== null && riderIdRaw !== '') {
+      const parsed = Number(riderIdRaw);
+      const rider = await usersRepo.findById(parsed);
+      if (!rider || rider.role !== 'rider' || rider.is_active === false) {
+        return res.status(404).json({ error: 'Selected active delivery partner not found.' });
+      }
+      await ordersRepo.assignRider(id, { id: rider.id, name: rider.name, phone: rider.phone });
+    }
+
+    const otp = generateDeliveryOTP();
+    const updated = await ordersRepo.dispatchWithOtp(id, otp);
+    await logAudit(req.user!.id, 'admin', 'ORDER_DISPATCHED_OTP', 'orders', id, `Dispatched order #${updated.order_number} with 4-digit customer OTP`);
+    res.json({
+      message: 'Order dispatched! 4-digit delivery OTP has been sent to the customer.',
+      order: { ...updated, delivery_otp: undefined }
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Admin Delivery Partner (Rider) Management
+app.get('/api/admin/riders', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const [riders, orders] = await Promise.all([usersRepo.listRiders(), ordersRepo.list()]);
+    const list = riders.map(({ password_hash: _pw, ...rider }) => {
+      const assigned = orders.filter(o => o.rider_id === rider.id);
+      const activeCount = assigned.filter(o => ['confirmed', 'packed', 'dispatched'].includes(o.status)).length;
+      const deliveredCount = assigned.filter(o => o.status === 'delivered').length;
+      const cashInHand = assigned
+        .filter(o => o.status === 'delivered' && o.cod_collected && !o.cod_reconciled)
+        .reduce((s, o) => s + Number(o.total_amount || 0), 0);
+      return {
+        ...rider,
+        active_deliveries: activeCount,
+        delivered_count: deliveredCount,
+        cash_in_hand: Math.round(cashInHand * 100) / 100
+      };
+    });
+    res.json(list);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/admin/riders', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { name, phone, password, address } = req.body || {};
+    const cleanPhone = normalizePhone(phone);
+    const cleanPassword = typeof password === 'string' ? password.trim() : '';
+    if (!name?.trim() || cleanPhone.length < 10 || cleanPassword.length < 6) {
+      return res.status(400).json({ error: 'Name, valid 10-digit mobile number, and password (min 6 chars) are required.' });
+    }
+    const existing = await usersRepo.findByPhoneAndRole(cleanPhone, 'rider');
+    if (existing) {
+      return res.status(400).json({ error: 'A delivery partner with this mobile number already exists.' });
+    }
+    const passwordHash = await bcrypt.hash(cleanPassword, 10);
+    const rider = await usersRepo.create({
+      phone: cleanPhone,
+      name: String(name).trim(),
+      email: null,
+      role: 'rider',
+      password_hash: passwordHash,
+      address: address ? String(address).trim() : null,
+      landmark: null,
+      city: '',
+      pincode: '',
+      is_active: true,
+      created_at: new Date().toISOString()
+    });
+    const { password_hash: _pw, ...safeRider } = rider;
+    await logAudit(req.user!.id, 'admin', 'RIDER_CREATED', 'users', rider.id, `Added delivery partner ${rider.name} (${cleanPhone})`);
+    res.status(201).json(safeRider);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.put('/api/admin/riders/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const existing = await usersRepo.findById(id);
+    if (!existing || existing.role !== 'rider') {
+      return res.status(404).json({ error: 'Delivery partner not found.' });
+    }
+    const { name, phone, is_active, address } = req.body || {};
+    const patch: Partial<UserDoc> = {};
+    if (name !== undefined && String(name).trim()) patch.name = String(name).trim();
+    if (phone !== undefined) {
+      const cleanPhone = normalizePhone(phone);
+      if (cleanPhone.length < 10) return res.status(400).json({ error: 'Valid 10-digit mobile number is required.' });
+      patch.phone = cleanPhone;
+    }
+    if (is_active !== undefined) patch.is_active = Boolean(is_active);
+    if (address !== undefined) patch.address = address ? String(address).trim() : null;
+
+    const updated = await usersRepo.update(id, patch);
+    if (!updated) return res.status(404).json({ error: 'Delivery partner not found.' });
+    const { password_hash: _pw, ...safeRider } = updated;
+    await logAudit(req.user!.id, 'admin', 'RIDER_UPDATED', 'users', id, `Updated delivery partner ${updated.name}`);
+    res.json(safeRider);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/admin/riders/:id/reset-password', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password.trim() : '';
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'New password must be at least 6 characters.' });
+    }
+    const existing = await usersRepo.findById(id);
+    if (!existing || existing.role !== 'rider') {
+      return res.status(404).json({ error: 'Delivery partner not found.' });
+    }
+    const newHash = await bcrypt.hash(newPassword, 10);
+    const nextVersion = (typeof existing.token_version === 'number' ? existing.token_version : 0) + 1;
+    await usersRepo.update(id, {
+      password_hash: newHash,
+      password_changed_at: new Date().toISOString(),
+      token_version: nextVersion
+    });
+    await logAudit(req.user!.id, 'admin', 'RIDER_PASSWORD_RESET', 'users', id, `Reset password for delivery partner ${existing.name}`);
+    res.json({ message: `Password reset successfully for ${existing.name}.` });
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
 
 // Admin Dashboard Analytics & Statistics
 app.get('/api/admin/stats', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const [orders, allProducts, stores, customers, complaints] = await Promise.all([
+    const [orders, allProducts, riders, customers, complaints, suppliers] = await Promise.all([
       ordersRepo.list(),
-      productsRepo.list({ includeInactive: true, includeWholesale: false }),
-      storesRepo.listAll(),
+      productsRepo.list({ includeInactive: true, includeWholesale: true }),
+      usersRepo.listRiders(),
       usersRepo.listCustomers(),
-      complaintsRepo.listAll()
+      complaintsRepo.listAll(),
+      suppliersRepo.list()
     ]);
 
     const placedCount = orders.filter(o => o.status === 'placed').length;
@@ -1882,7 +2284,18 @@ app.get('/api/admin/stats', requireAuth, requireRole(['admin']), async (req: Aut
     const cancelledCount = orders.filter(o => o.status === 'cancelled').length;
 
     const deliveredOrders = orders.filter(o => o.status === 'delivered');
-    const totalRevenue = deliveredOrders.reduce((sum, o) => sum + Number(o.total_amount), 0);
+    const totalRevenue = Math.round(deliveredOrders.reduce((sum, o) => sum + Number(o.total_amount), 0) * 100) / 100;
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const todayRevenue = Math.round(
+      deliveredOrders
+        .filter(o => (o.cod_collected_at || o.updated_at || o.created_at || '').startsWith(todayStr))
+        .reduce((sum, o) => sum + Number(o.total_amount), 0) * 100
+    ) / 100;
+    const unreconciledCash = Math.round(
+      deliveredOrders
+        .filter(o => o.cod_collected && !o.cod_reconciled)
+        .reduce((sum, o) => sum + Number(o.total_amount), 0) * 100
+    ) / 100;
 
     const activeProducts = allProducts.filter(p => p.is_active !== false && !p.is_deleted);
     const outOfStock = activeProducts.filter(p => p.stock === 0).length;
@@ -1896,18 +2309,13 @@ app.get('/api/admin/stats', requireAuth, requireRole(['admin']), async (req: Aut
 
     const recentOrders = orders.slice(0, 8).map(o => ({
       ...o,
-      customer_phone: maskPhone(o.customer_phone),
-      delivery_address: maskAddress(o.delivery_address),
       delivery_otp: undefined,
       pickup_code: undefined
     }));
 
-    const approvedStores = stores.filter(s => s.approval_status === 'approved').length;
-    const pendingStores = stores.filter(s => s.approval_status === 'pending').length;
-    const rejectedStores = stores.filter(s => s.approval_status === 'rejected').length;
-    const suspendedStores = stores.filter(s => s.approval_status === 'approved' && s.is_active === false).length;
     const pendingOrdersCount = placedCount + confirmedCount + packedCount;
     const openComplaintsCount = complaints.filter(c => c.status === 'open' || c.status === 'in_review').length;
+    const activeRidersCount = riders.filter(r => r.is_active !== false).length;
 
     res.json({
       orders: {
@@ -1919,8 +2327,8 @@ app.get('/api/admin/stats', requireAuth, requireRole(['admin']), async (req: Aut
         delivered_count: deliveredCount,
         cancelled_count: cancelledCount,
         total_revenue: totalRevenue,
-        today_revenue: totalRevenue,
-        unreconciled_cash: 0
+        today_revenue: todayRevenue,
+        unreconciled_cash: unreconciledCash
       },
       inventory: {
         total_products: activeProducts.length,
@@ -1930,11 +2338,9 @@ app.get('/api/admin/stats', requireAuth, requireRole(['admin']), async (req: Aut
       },
       platform: {
         total_customers: customers.length,
-        total_stores: stores.length,
-        approved_stores: approvedStores,
-        pending_stores: pendingStores,
-        rejected_stores: rejectedStores,
-        suspended_stores: suspendedStores,
+        total_riders: riders.length,
+        active_riders: activeRidersCount,
+        total_suppliers: suppliers.length,
         total_products: allProducts.length,
         active_products: activeProducts.length,
         total_orders: orders.length,
@@ -1959,13 +2365,12 @@ app.get('/api/admin/reports', requireAuth, requireRole(['admin']), async (req: A
     const orders = await ordersRepo.list();
     const deliveredOrders = orders.filter(o => o.status === 'delivered');
 
-    // Aggregate category sales from delivered orders
     const itemsSnap = await getDocs(collection(firestoreDb, 'order_items'));
     const allItems = itemsSnap.docs.map(d => d.data());
     const deliveredOrderIds = new Set(deliveredOrders.map(o => o.id));
     const deliveredItems = allItems.filter(i => deliveredOrderIds.has(i.order_id));
 
-    const products = await productsRepo.list({ includeInactive: true, includeWholesale: false });
+    const products = await productsRepo.list({ includeInactive: true, includeWholesale: true });
     const prodMap = new Map(products.map(p => [p.id, p]));
 
     const catSalesMap: Record<string, { units: number; revenue: number }> = {};
@@ -1981,12 +2386,7 @@ app.get('/api/admin/reports', requireAuth, requireRole(['admin']), async (req: A
       .map(([category, d]) => ({ category, units_sold: d.units, revenue: d.revenue }))
       .sort((a, b) => b.revenue - a.revenue);
 
-    const invSnap = await getDocs(collection(firestoreDb, 'inventory'));
-    const inventoryLogs = invSnap.docs
-      .map(d => d.data())
-      .filter((log: any) => prodMap.has(Number(log.product_id)))
-      .sort((a: any, b: any) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
-      .slice(0, 25);
+    const inventoryLogs = await productsRepo.listInventoryLogs(25);
 
     res.json({
       categorySales,
@@ -2009,26 +2409,210 @@ app.get('/api/admin/audit-logs', requireAuth, requireRole(['admin']), async (req
   }
 });
 
-// Retired central suppliers, purchase orders, rider fleet, and COD reconciliation routes
-app.all(
-  [
-    '/api/suppliers',
-    '/api/purchase-orders',
-    '/api/purchase-orders/:id/receive',
-    '/api/rider/assigned-orders',
-    '/api/rider/orders/:id/verify-otp-deliver',
-    '/api/rider/orders/:id/report-failed',
-    '/api/rider/cod-summary',
-    '/api/admin/cod-pending',
-    '/api/admin/cod-reconcile'
-  ],
-  requireAuth,
-  (req: Request, res: Response) => {
-    return res.status(410).json({
-      error: 'Legacy central warehouse procurement and rider COD reconciliation routes have been retired.'
-    });
+// Suppliers & Purchase Orders (Wholesale Stock Receiving)
+app.get('/api/suppliers', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const list = await suppliersRepo.list();
+    res.json(list);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
   }
-);
+});
+
+app.post('/api/suppliers', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { name, phone, contact_person, email, address, city, gst_number } = req.body || {};
+    if (!name?.trim() || !phone?.trim()) {
+      return res.status(400).json({ error: 'Supplier name and phone number are required.' });
+    }
+    const created = await suppliersRepo.create({
+      name: String(name).trim(),
+      phone: normalizePhone(phone) || String(phone).trim(),
+      contact_person: contact_person ? String(contact_person).trim() : '',
+      email: email ? String(email).trim() : null,
+      address: address ? String(address).trim() : '',
+      city: city ? String(city).trim() : '',
+      gst_number: gst_number ? String(gst_number).trim() : ''
+    });
+    await logAudit(req.user!.id, 'admin', 'SUPPLIER_CREATED', 'suppliers', created.id, `Added supplier "${created.name}"`);
+    res.status(201).json(created);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/purchase-orders', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const list = await purchaseOrdersRepo.list();
+    res.json(list);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/purchase-orders', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { supplier_id, items, notes } = req.body || {};
+    const supId = Number(supplier_id);
+    if (!Number.isFinite(supId) || supId <= 0 || !Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'Valid supplier and at least one line item are required.' });
+    }
+    const normalizedItems: { product_id: number; product_name: string; quantity: number; cost_price: number }[] = [];
+    for (const rawItem of items) {
+      const pid = Number(rawItem?.product_id);
+      const qty = Number(rawItem?.quantity);
+      const rawCost = rawItem?.cost_price ?? rawItem?.unit_cost;
+      if (!Number.isFinite(pid) || pid <= 0 || !Number.isFinite(qty) || qty <= 0) {
+        return res.status(400).json({ error: 'Each purchase order item needs a valid product and positive quantity.' });
+      }
+      const prod = await productsRepo.findById(pid);
+      if (!prod || prod.is_deleted) {
+        return res.status(404).json({ error: `Product #${pid} not found.` });
+      }
+      const costPrice = rawCost !== undefined && rawCost !== null && rawCost !== ''
+        ? Number(rawCost)
+        : Number(prod.purchase_cost || prod.price || 0);
+      if (!Number.isFinite(costPrice) || costPrice < 0) {
+        return res.status(400).json({ error: `Invalid purchase cost for "${prod.name}".` });
+      }
+      normalizedItems.push({
+        product_id: pid,
+        product_name: prod.name,
+        quantity: Math.round(qty * 100) / 100,
+        cost_price: Math.round(costPrice * 100) / 100
+      });
+    }
+    const po = await purchaseOrdersRepo.create(supId, normalizedItems, notes);
+    await logAudit(req.user!.id, 'admin', 'PURCHASE_ORDER_CREATED', 'purchase_orders', po.id, `Created PO #${po.po_number} for ₹${po.total_amount}`);
+    res.status(201).json(po);
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/purchase-orders/:id/receive', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const updated = await purchaseOrdersRepo.receive(id);
+    await logAudit(req.user!.id, 'admin', 'PURCHASE_ORDER_RECEIVED', 'purchase_orders', id, `Received stock for PO #${updated.po_number}`);
+    res.json({ message: 'Purchase order received and product inventory updated!', purchase_order: updated });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Rider Portal (Assigned Deliveries, 4-digit OTP Verification, Failure Reporting & COD Summary)
+app.get('/api/rider/assigned-orders', requireAuth, requireRole(['rider']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const orders = await ordersRepo.list({ rider_id: req.user!.id });
+    const itemsMap = orders.length > 0 ? await ordersRepo.listItemsForOrders(orders.map(o => o.id)) : new Map();
+    res.json(
+      orders.map(o => ({
+        ...o,
+        delivery_otp: undefined,
+        pickup_code: undefined,
+        items: itemsMap.get(o.id) || []
+      }))
+    );
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/rider/orders/:id/verify-otp-deliver', requireAuth, requireRole(['rider']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const otp = String(req.body?.otp || '').trim();
+    if (!/^\d{4}$/.test(otp)) {
+      return res.status(400).json({ error: 'Please enter the 4-digit customer Delivery OTP.' });
+    }
+    const result = await ordersRepo.verifyOtpAndDeliverTransactional(id, req.user!.id, otp);
+    if (!result.ok) {
+      return res.status(result.statusCode || 400).json({ error: result.error });
+    }
+    await logAudit(req.user!.id, 'rider', 'ORDER_DELIVERED_OTP', 'orders', id, `Rider ${req.user!.name} verified OTP and delivered order #${result.order.order_number}`);
+    res.json({
+      message: 'Delivery verified and marked as completed! COD cash recorded.',
+      order: { ...result.order, delivery_otp: undefined }
+    });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/rider/orders/:id/report-failed', requireAuth, requireRole(['rider']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const id = parseInt(req.params.id, 10);
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) {
+      return res.status(400).json({ error: 'Please provide a failure reason.' });
+    }
+    const updated = await ordersRepo.reportDeliveryFailure(id, req.user!.id, reason);
+    await logAudit(req.user!.id, 'rider', 'ORDER_DELIVERY_FAILED', 'orders', id, `Rider reported delivery issue on #${updated.order_number}: ${reason}`);
+    res.json({ message: 'Delivery issue reported to Admin.', order: { ...updated, delivery_otp: undefined } });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/rider/cod-summary', requireAuth, requireRole(['rider']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const [orders, recSnap] = await Promise.all([
+      ordersRepo.list({ rider_id: req.user!.id }),
+      getDocs(query(collection(firestoreDb, 'cod_reconciliations'), where('rider_id', '==', req.user!.id)))
+    ]);
+    const reconciliations = recSnap.docs
+      .map(d => d.data() as any)
+      .sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+    const collectedOrders = orders.filter(o => o.status === 'delivered' && o.cod_collected);
+    const unreconciledOrders = collectedOrders.filter(o => !o.cod_reconciled);
+    const cashInHand = Math.round(unreconciledOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0) * 100) / 100;
+    const totalCollected = Math.round(collectedOrders.reduce((s, o) => s + Number(o.total_amount || 0), 0) * 100) / 100;
+    const totalTips = Math.round(collectedOrders.reduce((s, o) => s + Number(o.tip_amount || 0), 0) * 100) / 100;
+    const totalReconciled = Math.round(reconciliations.reduce((s, r) => s + Number(r.total_amount || 0), 0) * 100) / 100;
+    res.json({
+      summary: {
+        total_collected_orders: collectedOrders.length,
+        total_cash_collected: totalCollected,
+        total_tips_collected: totalTips,
+        pending_reconcile_orders: unreconciledOrders.length,
+        cash_in_hand: cashInHand,
+        reconciled_orders: collectedOrders.length - unreconciledOrders.length,
+        reconciled_amount: totalReconciled
+      },
+      pendingOrders: unreconciledOrders.map(o => ({ ...o, delivery_otp: undefined })),
+      reconciliations
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+// Admin COD Reconciliation Routes
+app.get('/api/admin/cod-pending', requireAuth, requireRole(['admin']), async (_req: AuthenticatedRequest, res: Response) => {
+  try {
+    const list = await codReconciliationsRepo.getPendingPerRider();
+    res.json(list);
+  } catch (err: any) {
+    res.status(500).json({ error: safeServerError(err) });
+  }
+});
+
+app.post('/api/admin/cod-reconcile', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const riderId = parseInt(req.body?.rider_id, 10);
+    const notes = req.body?.notes ? String(req.body.notes).trim() : undefined;
+    if (!Number.isFinite(riderId) || riderId <= 0) {
+      return res.status(400).json({ error: 'Valid delivery partner ID is required.' });
+    }
+    const rec = await codReconciliationsRepo.reconcileRider(riderId, req.user!.id, notes);
+    await logAudit(req.user!.id, 'admin', 'COD_RECONCILED', 'cod_reconciliations', rec.id, `Reconciled ₹${rec.total_amount} COD cash from rider ${rec.rider_name}`);
+    res.json({ message: `Reconciled ₹${rec.total_amount} from ${rec.rider_name}.`, reconciliation: rec });
+  } catch (err: any) {
+    res.status(400).json({ error: err.message });
+  }
+});
 
 // Notifications
 app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
@@ -2196,1191 +2780,13 @@ app.delete('/api/admin/reviews/:id', requireAuth, requireRole(['admin']), async 
 });
 
 // ----------------------------------------------------
-// Hyperlocal Grocery Marketplace: Store Self-Registration & Public Discovery
-// ----------------------------------------------------
-app.post('/api/stores/register', storeRegisterLimiter, async (req: Request, res: Response) => {
-  try {
-    const {
-      owner_name,
-      phone,
-      email,
-      password,
-      store_name,
-      description,
-      address,
-      landmark,
-      locality,
-      village,
-      city,
-      district,
-      state,
-      pincode,
-      lat,
-      lng,
-      photos,
-      opening_hours,
-      service_type,
-      delivery_radius_km,
-      delivery_fee,
-      min_order_amount
-    } = req.body;
-
-    const cleanPhone = normalizePhone(phone);
-    const cleanPassword = typeof password === 'string' ? password.trim() : '';
-    const cleanEmail = email ? String(email).trim() : '';
-    const cleanLocality = locality ? String(locality).trim() : '';
-    const cleanVillage = village ? String(village).trim() : '';
-    const cleanCity = city ? String(city).trim() : '';
-    const cleanDistrict = district ? String(district).trim() : '';
-    const cleanState = state ? String(state).trim() : '';
-    const cleanPincode = pincode ? String(pincode).trim() : '';
-
-    if (!owner_name?.trim() || !cleanPhone || !cleanPassword || !store_name?.trim() || !address?.trim()) {
-      return res.status(400).json({
-        error: 'Owner name, 10-digit mobile number, password, store name, and store address are required.'
-      });
-    }
-    if (cleanPhone.length < 10) {
-      return res.status(400).json({ error: 'Please enter a valid 10-digit mobile number.' });
-    }
-    if (cleanPassword.length < 6) {
-      return res.status(400).json({ error: 'Password must be at least 6 characters.' });
-    }
-    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({ error: 'Please enter a valid store email address.' });
-    }
-    if (cleanPincode && !/^\d{6}$/.test(cleanPincode)) {
-      return res.status(400).json({ error: 'Please enter a valid 6-digit Indian PIN code.' });
-    }
-
-    const sLat = Number(lat);
-    const sLng = Number(lng);
-    if (!isValidCoordinate(sLat, sLng)) {
-      return res.status(400).json({ error: 'Please pin your exact store location on the map.' });
-    }
-
-    const existingOwner = await usersRepo.findByPhoneAndRole(cleanPhone, 'store_owner');
-    if (existingOwner) {
-      return res.status(400).json({
-        error: 'A store owner account with this mobile number already exists. Please sign in instead.'
-      });
-    }
-
-    const validServiceType: 'delivery' | 'pickup' | 'both' =
-      service_type === 'delivery' || service_type === 'pickup' || service_type === 'both'
-        ? service_type
-        : 'both';
-
-    const cleanPhotos = sanitizeStorePhotos(photos);
-    assertTotalStoreMediaSize(null, null, cleanPhotos);
-    const passwordHash = await bcrypt.hash(cleanPassword, 10);
-    const nowIso = new Date().toISOString();
-
-    const ownerUser = await usersRepo.create({
-      phone: cleanPhone,
-      name: owner_name.trim(),
-      email: cleanEmail || null,
-      role: 'store_owner',
-      store_id: null,
-      password_hash: passwordHash,
-      address: address.trim(),
-      landmark: landmark?.trim() || null,
-      city: cleanCity,
-      pincode: cleanPincode,
-      is_active: true,
-      created_at: nowIso
-    });
-
-    const store = await storesRepo.create({
-      owner_id: ownerUser.id,
-      owner_name: owner_name.trim(),
-      owner_phone: cleanPhone,
-      email: cleanEmail || null,
-      name: store_name.trim(),
-      description: description?.trim() || null,
-      address: address.trim(),
-      landmark: landmark?.trim() || null,
-      locality: cleanLocality || null,
-      village: cleanVillage || null,
-      city: cleanCity,
-      district: cleanDistrict || null,
-      state: cleanState || null,
-      pincode: cleanPincode,
-      lat: sLat,
-      lng: sLng,
-      logo_url: null,
-      banner_url: null,
-      photos: cleanPhotos,
-      opening_hours: opening_hours?.trim() || '08:00 AM - 09:00 PM',
-      opening_time: null,
-      closing_time: null,
-      weekly_closed_days: [],
-      service_type: validServiceType,
-      delivery_radius_km: Math.max(0.5, Number(delivery_radius_km) || 5),
-      delivery_fee: Math.max(0, Number(delivery_fee) || 0),
-      min_order_amount: Math.max(0, Number(min_order_amount) || 0),
-      delivery_info: null,
-      approval_status: 'pending',
-      rejection_reason: null,
-      is_active: true,
-      is_open: true,
-      featured: false,
-      subscription_tier: 'free',
-      created_at: nowIso,
-      updated_at: nowIso
-    });
-
-    await usersRepo.update(ownerUser.id, { store_id: store.id });
-
-    const adminUsers = await usersRepo.listAdmins();
-    for (const adm of adminUsers) {
-      await notificationsRepo.create({
-        user_id: adm.id,
-        title: 'New Store Registration Pending Approval 🏪',
-        message: `${store.name}${cleanCity ? ` (${cleanCity})` : ''} (${owner_name.trim()}, ${cleanPhone}) has registered and awaits your approval.`,
-        type: 'store'
-      });
-    }
-
-    const userPayload = {
-      id: ownerUser.id,
-      phone: ownerUser.phone,
-      name: ownerUser.name,
-      email: ownerUser.email,
-      role: ownerUser.role,
-      store_id: store.id,
-      is_active: true,
-      address: ownerUser.address,
-      landmark: ownerUser.landmark,
-      city: ownerUser.city,
-      pincode: ownerUser.pincode
-    };
-
-    const token = generateToken(userPayload as any);
-    await logAudit(ownerUser.id, 'store_owner', 'STORE_REGISTERED', 'stores', store.id, `Registered store ${store.name} (pending admin approval)`);
-
-    setAuthCookie(req, res, token);
-
-    res.status(201).json({
-      message: 'Store registered successfully! Your store is pending Admin approval before appearing to customers.',
-      token,
-      user: userPayload,
-      store: sanitizePublicStore(store)
-    });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Store registration failed.' });
-  }
-});
-
-// Customer Store Discovery: Returns real Admin-approved active stores across India, sorted by distance when coordinates are supplied
-app.get('/api/stores/nearby', async (req: Request, res: Response) => {
-  try {
-    const rawSearchQuery = String(req.query.search || '').trim();
-    const qLat = Number(req.query.lat);
-    const qLng = Number(req.query.lng);
-    const hasCoords = isValidCoordinate(qLat, qLng);
-    const search = rawSearchQuery.toLowerCase();
-    const cityFilter = String(req.query.city || '').trim().toLowerCase();
-    const villageFilter = String(req.query.village || '').trim().toLowerCase();
-    const localityFilter = String(req.query.locality || '').trim().toLowerCase();
-    const stateFilter = String(req.query.state || '').trim().toLowerCase();
-    const districtFilter = String(req.query.district || '').trim().toLowerCase();
-    const pincodeFilter = String(req.query.pincode || '').trim();
-
-    const platformSettings = await settingsRepo.getPlatformSettings();
-    const approvedStores = (await storesRepo.listApprovedActive()).filter(st => {
-      if (!isValidCoordinate(st.lat, st.lng) || !st.address?.trim()) return false;
-      if (platformSettings.store_visibility_rule === 'approved_active_open_only' && st.is_open === false) {
-        return false;
-      }
-      if (cityFilter && !(st.city || '').toLowerCase().includes(cityFilter) && !(st.village || '').toLowerCase().includes(cityFilter) && !(st.address || '').toLowerCase().includes(cityFilter)) {
-        return false;
-      }
-      if (villageFilter && !(st.village || '').toLowerCase().includes(villageFilter) && !(st.city || '').toLowerCase().includes(villageFilter) && !(st.address || '').toLowerCase().includes(villageFilter)) {
-        return false;
-      }
-      if (localityFilter && !(st.locality || '').toLowerCase().includes(localityFilter) && !(st.landmark || '').toLowerCase().includes(localityFilter) && !(st.address || '').toLowerCase().includes(localityFilter)) {
-        return false;
-      }
-      if (stateFilter && !(st.state || '').toLowerCase().includes(stateFilter) && !(st.address || '').toLowerCase().includes(stateFilter)) {
-        return false;
-      }
-      if (districtFilter && !(st.district || '').toLowerCase().includes(districtFilter) && !(st.address || '').toLowerCase().includes(districtFilter)) {
-        return false;
-      }
-      if (pincodeFilter && (st.pincode || '') !== pincodeFilter) {
-        return false;
-      }
-      return true;
-    });
-    const allProducts = await productsRepo.list({ includeWholesale: false });
-
-    const productCountMap: Record<number, number> = {};
-    const availableProductNamesMap: Record<number, string[]> = {};
-    const availableProductSearchTermsMap: Record<number, string[]> = {};
-    for (const p of allProducts) {
-      if (p.store_id) {
-        productCountMap[p.store_id] = (productCountMap[p.store_id] || 0) + 1;
-        if (p.is_active !== false && !p.is_deleted && Number(p.stock) > 0 && p.name) {
-          if (!availableProductNamesMap[p.store_id]) {
-            availableProductNamesMap[p.store_id] = [];
-            availableProductSearchTermsMap[p.store_id] = [];
-          }
-          availableProductNamesMap[p.store_id].push(p.name);
-          availableProductSearchTermsMap[p.store_id].push(
-            [p.name, p.brand || '', p.category_name || '', p.description || ''].filter(Boolean).join(' ')
-          );
-        }
-      }
-    }
-
-    let enriched = approvedStores.map(st => {
-      const distKm = hasCoords
-        ? Math.round(calculateHaversineKm(qLat, qLng, st.lat, st.lng) * 100) / 100
-        : null;
-      return sanitizePublicStore(st, {
-        distance_km: distKm,
-        product_count: productCountMap[st.id] || 0,
-        available_product_names: availableProductNamesMap[st.id] || []
-      });
-    });
-
-    if (search) {
-      enriched = enriched.filter(st =>
-        matchesStoreSearch(st, rawSearchQuery, availableProductSearchTermsMap[st.id])
-      );
-    }
-
-    if (hasCoords) {
-      enriched.sort((a, b) => (a.distance_km ?? Number.POSITIVE_INFINITY) - (b.distance_km ?? Number.POSITIVE_INFINITY));
-    } else {
-      enriched.sort((a, b) => (b.product_count ?? 0) - (a.product_count ?? 0) || b.id - a.id);
-    }
-    res.json(enriched);
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.get('/api/stores/:id', async (req: Request, res: Response) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const store = await storesRepo.findById(id);
-    if (
-      !store ||
-      store.approval_status !== 'approved' ||
-      store.is_active === false ||
-      !isValidCoordinate(store.lat, store.lng) ||
-      !store.address?.trim()
-    ) {
-      return res.status(404).json({ error: 'Store not found or unavailable.' });
-    }
-    const qLat = Number(req.query.lat);
-    const qLng = Number(req.query.lng);
-    const distKm = isValidCoordinate(qLat, qLng)
-      ? Math.round(calculateHaversineKm(qLat, qLng, store.lat, store.lng) * 100) / 100
-      : null;
-    const storeProds = await productsRepo.list({ store_id: id, includeWholesale: false });
-
-    res.json(
-      sanitizePublicStore(store, {
-        distance_km: distKm,
-        product_count: storeProds.length
-      })
-    );
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.get('/api/stores/:id/products', async (req: Request, res: Response) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const store = await storesRepo.findById(id);
-    if (
-      !store ||
-      store.approval_status !== 'approved' ||
-      store.is_active === false ||
-      !isValidCoordinate(store.lat, store.lng)
-    ) {
-      return res.status(404).json({ error: 'Store not found or unavailable.' });
-    }
-    const { category, search, in_stock } = req.query;
-    const products = await productsRepo.list({
-      store_id: id,
-      category: category as string,
-      search: search as string,
-      in_stock: in_stock === 'true',
-      includeZeroStockUnavailable: true,
-      includeWholesale: false
-    });
-    res.json(products);
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.post('/api/stores/:id/delivery-quote', async (req: Request, res: Response) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const store = await storesRepo.findById(id);
-    if (!store || store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(404).json({ error: 'Store not found or unavailable.' });
-    }
-    if (!isValidCoordinate(store.lat, store.lng)) {
-      return res.status(400).json({ error: 'Store location coordinates are unavailable.' });
-    }
-
-    const cLat = Number(req.body?.customer_lat);
-    const cLng = Number(req.body?.customer_lng);
-    if (!isValidCoordinate(cLat, cLng)) {
-      return res.status(400).json({ error: 'Valid delivery coordinates are required.' });
-    }
-
-    const road = await calculateRoadDistanceKm(store.lat, store.lng, cLat, cLng);
-    const radius = Math.max(0.5, Number(store.delivery_radius_km) || 5);
-    const deliverable =
-      (store.service_type === 'delivery' || store.service_type === 'both') && road.distance_km <= radius;
-
-    res.json({
-      deliverable,
-      distance_km: road.distance_km,
-      duration_mins: road.duration_mins,
-      distance_source: road.source,
-      delivery_fee: Math.max(0, Number(store.delivery_fee || 0)),
-      handling_fee: 0,
-      max_delivery_distance_km: radius,
-      pricing_mode: 'slabs',
-      matched_slab_label:
-        Number(store.delivery_fee || 0) === 0
-          ? 'Free Store-Managed Delivery'
-          : `Store-Managed Delivery (₹${store.delivery_fee})`,
-      store_lat: store.lat,
-      store_lng: store.lng,
-      store_address: store.address,
-      warehouse_lat: store.lat,
-      warehouse_lng: store.lng,
-      warehouse_address: store.address,
-      reason: !deliverable
-        ? store.service_type === 'pickup'
-          ? `${store.name} supports Store Pickup only.`
-          : `Delivery unavailable beyond ${radius} km for ${store.name}. Your location is ${road.distance_km} km away.`
-        : undefined
-    });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message || 'Failed to compute store delivery distance.' });
-  }
-});
-
-// ----------------------------------------------------
-// Store Owner Dashboard Routes (Strict Store Ownership Isolation)
-// ----------------------------------------------------
-async function getStoreForOwnerOr404(ownerId: number) {
-  const store = await storesRepo.findByOwnerId(ownerId);
-  return store;
-}
-
-app.get('/api/store-owner/my-store', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) {
-      return res.status(404).json({ error: 'No store found for this owner account.' });
-    }
-    const products = await productsRepo.list({ store_id: store.id, includeInactive: true, includeWholesale: false });
-    const orders = await ordersRepo.list({ store_id: store.id });
-
-    const availableProducts = products.filter(p => p.is_active !== false && Number(p.stock) > 0).length;
-    const unavailableProducts = products.length - availableProducts;
-    const newOrders = orders.filter(o => o.status === 'placed').length;
-    const inProgressOrders = orders.filter(o => ['confirmed', 'packed', 'dispatched'].includes(o.status)).length;
-    const completedOrders = orders.filter(o => o.status === 'delivered').length;
-    const cancelledOrders = orders.filter(o => o.status === 'cancelled').length;
-    // Completed sales only — cancelled/rejected orders are strictly excluded
-    const completedSales = Math.round(
-      orders
-        .filter(o => o.status === 'delivered')
-        .reduce((sum, o) => sum + Number(o.total_amount || 0), 0) * 100
-    ) / 100;
-
-    res.json({
-      store,
-      stats: {
-        total_products: products.length,
-        available_products: availableProducts,
-        unavailable_products: unavailableProducts,
-        active_products: availableProducts,
-        total_orders: orders.length,
-        new_orders: newOrders,
-        pending_orders: newOrders,
-        active_orders: inProgressOrders,
-        in_progress_orders: inProgressOrders,
-        completed_orders: completedOrders,
-        cancelled_orders: cancelledOrders,
-        gross_order_value: completedSales,
-        platform_fee: 0,
-        net_earnings: completedSales,
-        total_revenue: completedSales
-      }
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.put('/api/store-owner/my-store', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) {
-      return res.status(404).json({ error: 'Store not found.' });
-    }
-    if (store.is_active === false) {
-      return res.status(403).json({ error: 'Your store has been suspended by Admin.' });
-    }
-
-    // Strict security guard: store owners cannot self-approve, unsuspend, or hijack store ownership/monetization flags
-    if (
-      req.body.approval_status !== undefined ||
-      req.body.is_active !== undefined ||
-      req.body.owner_id !== undefined ||
-      req.body.featured !== undefined ||
-      req.body.subscription_tier !== undefined
-    ) {
-      return res.status(403).json({
-        error: 'Forbidden: Approval status and platform administrative flags cannot be modified by store owners.'
-      });
-    }
-
-    const {
-      name,
-      description,
-      email,
-      owner_phone,
-      address,
-      landmark,
-      locality,
-      village,
-      city,
-      district,
-      state,
-      pincode,
-      lat,
-      lng,
-      logo_url,
-      banner_url,
-      photos,
-      opening_hours,
-      opening_time,
-      closing_time,
-      weekly_closed_days,
-      service_type,
-      delivery_radius_km,
-      delivery_fee,
-      min_order_amount,
-      delivery_info,
-      is_open
-    } = req.body;
-
-    const cleanEmail = email !== undefined ? String(email).trim() : undefined;
-    if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      return res.status(400).json({ error: 'Please enter a valid store email address.' });
-    }
-    const cleanPincode = pincode !== undefined ? String(pincode).trim() : undefined;
-    if (cleanPincode && !/^\d{6}$/.test(cleanPincode)) {
-      return res.status(400).json({ error: 'Please enter a valid 6-digit Indian PIN code.' });
-    }
-
-    let nextLat = store.lat;
-    let nextLng = store.lng;
-    if (lat !== undefined || lng !== undefined) {
-      const cLat = Number(lat);
-      const cLng = Number(lng);
-      if (!isValidCoordinate(cLat, cLng)) {
-        return res.status(400).json({ error: 'Invalid map coordinates.' });
-      }
-      nextLat = cLat;
-      nextLng = cLng;
-    }
-
-    let cleanOwnerPhone = store.owner_phone;
-    if (owner_phone !== undefined) {
-      const normalized = normalizePhone(owner_phone);
-      if (normalized.length !== 10) {
-        return res.status(400).json({ error: 'Store contact mobile number must be a valid 10-digit number.' });
-      }
-      cleanOwnerPhone = normalized;
-    }
-
-    if (delivery_fee !== undefined && (!Number.isFinite(Number(delivery_fee)) || Number(delivery_fee) < 0)) {
-      return res.status(400).json({ error: 'Delivery fee must be a valid non-negative amount.' });
-    }
-    if (min_order_amount !== undefined && (!Number.isFinite(Number(min_order_amount)) || Number(min_order_amount) < 0)) {
-      return res.status(400).json({ error: 'Minimum order amount must be a valid non-negative amount.' });
-    }
-    if (delivery_radius_km !== undefined && (!Number.isFinite(Number(delivery_radius_km)) || Number(delivery_radius_km) < 0.5)) {
-      return res.status(400).json({ error: 'Delivery radius must be at least 0.5 km.' });
-    }
-
-    const validDaysSet = new Set(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']);
-    const nextClosedDays = Array.isArray(weekly_closed_days)
-      ? Array.from(new Set(weekly_closed_days.map((d: any) => String(d).trim()).filter(d => validDaysSet.has(d))))
-      : store.weekly_closed_days || [];
-
-    const nextOpeningTime = opening_time !== undefined ? (opening_time ? String(opening_time).trim() : null) : store.opening_time || null;
-    const nextClosingTime = closing_time !== undefined ? (closing_time ? String(closing_time).trim() : null) : store.closing_time || null;
-
-    let nextOpeningHours = opening_hours ? String(opening_hours).trim() : store.opening_hours;
-    if (!opening_hours && (opening_time !== undefined || closing_time !== undefined || weekly_closed_days !== undefined)) {
-      if (nextOpeningTime && nextClosingTime) {
-        const closedSuffix = nextClosedDays.length > 0 ? ` · Closed: ${nextClosedDays.join(', ')}` : '';
-        nextOpeningHours = `${formatTime12h(nextOpeningTime)} - ${formatTime12h(nextClosingTime)}${closedSuffix}`;
-      }
-    }
-
-    const nextLogo = logo_url !== undefined ? (logo_url ? sanitizeImageValue(logo_url) : null) : (store.logo_url || null);
-    const nextBanner = banner_url !== undefined ? (banner_url ? sanitizeImageValue(banner_url) : null) : (store.banner_url || null);
-
-    let nextPhotos = photos !== undefined ? sanitizeStorePhotos(photos) : [...(Array.isArray(store.photos) ? store.photos : [])];
-    if (logo_url !== undefined || banner_url !== undefined) {
-      const oldSpecials = new Set([store.banner_url, store.logo_url].filter(Boolean));
-      const extras = nextPhotos.filter(p => !oldSpecials.has(p) && p !== nextBanner && p !== nextLogo);
-      nextPhotos = Array.from(new Set([nextBanner, nextLogo, ...extras].filter((x): x is string => Boolean(x)))).slice(0, 4);
-    }
-    assertTotalStoreMediaSize(nextLogo, nextBanner, nextPhotos);
-
-    const patch: Partial<StoreDoc> = {
-      ...(name !== undefined && String(name).trim() ? { name: String(name).trim() } : {}),
-      ...(description !== undefined ? { description: description ? String(description).trim() : null } : {}),
-      ...(cleanEmail !== undefined ? { email: cleanEmail || null } : {}),
-      owner_phone: cleanOwnerPhone,
-      ...(address !== undefined && String(address).trim() ? { address: String(address).trim() } : {}),
-      ...(landmark !== undefined ? { landmark: landmark ? String(landmark).trim() : null } : {}),
-      ...(locality !== undefined ? { locality: locality ? String(locality).trim() : null } : {}),
-      ...(village !== undefined ? { village: village ? String(village).trim() : null } : {}),
-      ...(city !== undefined ? { city: String(city).trim() } : {}),
-      ...(district !== undefined ? { district: district ? String(district).trim() : null } : {}),
-      ...(state !== undefined ? { state: state ? String(state).trim() : null } : {}),
-      ...(cleanPincode !== undefined ? { pincode: cleanPincode } : {}),
-      lat: nextLat,
-      lng: nextLng,
-      logo_url: nextLogo,
-      banner_url: nextBanner,
-      photos: nextPhotos,
-      opening_hours: nextOpeningHours,
-      opening_time: nextOpeningTime,
-      closing_time: nextClosingTime,
-      weekly_closed_days: nextClosedDays,
-      ...(service_type && ['delivery', 'pickup', 'both'].includes(service_type) ? { service_type } : {}),
-      ...(delivery_radius_km !== undefined ? { delivery_radius_km: Math.max(0.5, Number(delivery_radius_km)) } : {}),
-      ...(delivery_fee !== undefined ? { delivery_fee: Math.max(0, Number(delivery_fee)) } : {}),
-      ...(min_order_amount !== undefined ? { min_order_amount: Math.max(0, Number(min_order_amount)) } : {}),
-      ...(delivery_info !== undefined ? { delivery_info: delivery_info ? String(delivery_info).trim() : null } : {}),
-      ...(is_open !== undefined ? { is_open: Boolean(is_open) } : {})
-    };
-
-    const updated = await storesRepo.update(store.id, patch);
-    await logAudit(req.user!.id, 'store_owner', 'STORE_UPDATED', 'stores', store.id, `Updated store profile (${updated?.name})`);
-    res.json({ message: 'Store settings updated successfully.', store: updated });
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.get('/api/store-owner/images', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    const assets = await storeImagesRepo.listByStore(store.id);
-    res.json(assets);
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.post('/api/store-owner/upload-image', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    if (store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(403).json({ error: 'Your store must be approved and active to upload product images.' });
-    }
-
-    const rawImage = req.body?.image_url ?? req.body?.data_url ?? req.body?.image;
-    if (typeof rawImage !== 'string' || !rawImage.trim()) {
-      return res.status(400).json({ error: 'Please provide a valid PNG, JPG, or WebP image.' });
-    }
-
-    const cleanImageUrl = sanitizeImageValue(rawImage);
-    if (!cleanImageUrl) {
-      return res.status(400).json({ error: 'Please provide a valid PNG, JPG, or WebP image.' });
-    }
-
-    const { asset, deduplicated } = await storeImagesRepo.findOrCreate(store.id, cleanImageUrl);
-    res.status(deduplicated ? 200 : 201).json({
-      id: asset.id,
-      image_url: asset.image_url,
-      hash: asset.hash,
-      deduplicated
-    });
-  } catch (err: any) {
-    res.status(400).json({ error: err?.message || 'Image upload failed.' });
-  }
-});
-
-app.delete('/api/store-owner/images/:id', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    if (store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(403).json({ error: 'Your store must be approved and active to manage store images.' });
-    }
-    const deleted = await storeImagesRepo.deleteForStore(store.id, req.params.id);
-    if (!deleted) {
-      return res.status(404).json({ error: 'Store image asset not found.' });
-    }
-    await logAudit(req.user!.id, 'store_owner', 'STORE_IMAGE_DELETED', 'store_image_assets', req.params.id, `Removed image asset from store #${store.id}`);
-    res.json({ message: 'Image removed from store library.' });
-  } catch (err: any) {
-    const msg = String(err?.message || '');
-    if (msg.toLowerCase().includes('forbidden')) {
-      return res.status(403).json({ error: msg });
-    }
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.get('/api/store-owner/products', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-
-    const products = await productsRepo.list({
-      store_id: store.id,
-      includeInactive: true,
-      includeWholesale: false
-    });
-    res.json(products);
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.post('/api/store-owner/products', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    if (store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(403).json({ error: 'Your store must be approved and active to manage products.' });
-    }
-
-    const {
-      category_id,
-      name,
-      brand,
-      unit,
-      price,
-      mrp,
-      stock,
-      image_url,
-      description,
-      is_active,
-      product_type,
-      min_order_qty,
-      max_order_qty,
-      pricing_slabs
-    } = req.body;
-
-    if (!name || !String(name).trim() || !unit || !String(unit).trim() || price === undefined || price === null || price === '') {
-      return res.status(400).json({ error: 'Product name, unit, and selling price are required.' });
-    }
-
-    const resolvedCatId =
-      category_id !== undefined && category_id !== null && category_id !== ''
-        ? Number(category_id)
-        : 1;
-    if (!Number.isInteger(resolvedCatId) || resolvedCatId <= 0) {
-      return res.status(400).json({ error: 'Please select a valid category.' });
-    }
-    const categoryDoc = await categoriesRepo.findById(resolvedCatId);
-    if (!categoryDoc || categoryDoc.is_active === false) {
-      return res.status(400).json({ error: 'Selected category does not exist or is inactive.' });
-    }
-
-    const numPrice = Number(price);
-    const hasExplicitMrp = mrp !== undefined && mrp !== null && mrp !== '';
-    const numMrp = hasExplicitMrp ? Number(mrp) : numPrice;
-    const rawStock = stock !== undefined && stock !== null && stock !== '' ? Number(stock) : 0;
-
-    if (!Number.isFinite(numPrice) || numPrice < 0) {
-      return res.status(400).json({ error: 'Selling price cannot be negative.' });
-    }
-    if (!Number.isFinite(numMrp) || numMrp < 0) {
-      return res.status(400).json({ error: 'MRP cannot be negative.' });
-    }
-    if (hasExplicitMrp && numMrp < numPrice) {
-      return res.status(400).json({ error: 'MRP cannot be less than selling price.' });
-    }
-    if (!Number.isFinite(rawStock) || rawStock < 0) {
-      return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
-    }
-
-    const numStock = Math.round(rawStock * 100) / 100;
-    if (numStock <= 0 && is_active === true) {
-      return res.status(400).json({ error: 'Cannot mark a product with 0 stock as available. Increase stock above 0 first.' });
-    }
-    const resolvedIsActive = numStock <= 0 ? false : (is_active === undefined ? true : Boolean(is_active));
-
-    const discount = numMrp > numPrice && numMrp > 0 ? Math.round(((numMrp - numPrice) / numMrp) * 100) : 0;
-    const resolvedType = normalizeProductType(product_type, String(unit).trim());
-    const minOrderQty =
-      min_order_qty !== undefined && min_order_qty !== null && min_order_qty !== ''
-        ? Number(min_order_qty)
-        : 1;
-    const maxOrderQty =
-      max_order_qty !== undefined && max_order_qty !== null && max_order_qty !== ''
-        ? Number(max_order_qty)
-        : null;
-
-    if (!Number.isFinite(minOrderQty) || minOrderQty <= 0) {
-      return res.status(400).json({ error: 'Minimum order quantity must be greater than 0.' });
-    }
-    if (resolvedType === 'packaged' && !Number.isInteger(minOrderQty)) {
-      return res.status(400).json({ error: 'Minimum order quantity must be a whole number for packaged items.' });
-    }
-    if (maxOrderQty !== null) {
-      if (!Number.isFinite(maxOrderQty) || maxOrderQty <= 0) {
-        return res.status(400).json({ error: 'Maximum order quantity must be greater than 0.' });
-      }
-      if (resolvedType === 'packaged' && !Number.isInteger(maxOrderQty)) {
-        return res.status(400).json({ error: 'Maximum order quantity must be a whole number for packaged items.' });
-      }
-      if (maxOrderQty < minOrderQty) {
-        return res.status(400).json({ error: 'Maximum order quantity cannot be less than minimum order quantity.' });
-      }
-    }
-
-    const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
-    if (!slabCheck.valid) {
-      return res.status(400).json({ error: slabCheck.error });
-    }
-
-    const cleanImageUrl = image_url ? sanitizeImageValue(image_url) : null;
-    if (cleanImageUrl) {
-      await storeImagesRepo.findOrCreate(store.id, cleanImageUrl).catch(() => {});
-    }
-
-    const product = await productsRepo.create({
-      category_id: resolvedCatId,
-      store_id: store.id,
-      store_name: store.name,
-      name: String(name).trim(),
-      brand: brand ? String(brand).trim().slice(0, 80) : null,
-      unit: String(unit).trim(),
-      price: numPrice,
-      mrp: numMrp,
-      discount_percent: discount,
-      stock: numStock,
-      image_url: cleanImageUrl,
-      description: description ? String(description).trim() : null,
-      is_active: resolvedIsActive,
-      is_deleted: false,
-      product_type: resolvedType,
-      min_order_qty: minOrderQty,
-      max_order_qty: maxOrderQty,
-      pricing_slabs: slabCheck.slabs,
-      created_at: new Date().toISOString()
-    });
-
-    await logAudit(req.user!.id, 'store_owner', 'STORE_PRODUCT_CREATED', 'products', product.id, `Store ${store.name} added ${product.name}`);
-    res.status(201).json(sanitizeProductForCustomer(product));
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.put('/api/store-owner/products/:id', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    if (store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(403).json({ error: 'Your store must be approved and active to edit products.' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    const existing = await productsRepo.findById(id);
-    if (!existing || existing.is_deleted) {
-      return res.status(404).json({ error: 'Product not found.' });
-    }
-    if (existing.store_id !== store.id) {
-      return res.status(403).json({ error: 'Forbidden: You can only edit products belonging to your own store.' });
-    }
-
-    const {
-      category_id,
-      name,
-      brand,
-      unit,
-      price,
-      mrp,
-      stock,
-      image_url,
-      description,
-      is_active,
-      product_type,
-      min_order_qty,
-      max_order_qty,
-      pricing_slabs
-    } = req.body;
-
-    if (name !== undefined && !String(name).trim()) {
-      return res.status(400).json({ error: 'Product name cannot be empty.' });
-    }
-    if (unit !== undefined && !String(unit).trim()) {
-      return res.status(400).json({ error: 'Product unit cannot be empty.' });
-    }
-    if (price !== undefined && (price === null || price === '')) {
-      return res.status(400).json({ error: 'Selling price cannot be empty.' });
-    }
-    if (stock !== undefined && (stock === null || stock === '')) {
-      return res.status(400).json({ error: 'Stock quantity cannot be empty.' });
-    }
-
-    let resolvedCategoryPatch: Record<string, any> = {};
-    if (category_id !== undefined) {
-      const nextCatId = Number(category_id);
-      if (!Number.isInteger(nextCatId) || nextCatId <= 0) {
-        return res.status(400).json({ error: 'Please select a valid category.' });
-      }
-      const categoryDoc = await categoriesRepo.findById(nextCatId);
-      if (!categoryDoc || categoryDoc.is_active === false) {
-        return res.status(400).json({ error: 'Selected category does not exist or is inactive.' });
-      }
-      resolvedCategoryPatch = { category_id: nextCatId };
-    }
-
-    const numPrice = price !== undefined ? Number(price) : Number(existing.price);
-    const hasExplicitMrp = mrp !== undefined && mrp !== null && mrp !== '';
-    const numMrp = hasExplicitMrp
-      ? Number(mrp)
-      : Math.max(Number(existing.mrp ?? numPrice), numPrice);
-    const rawStock = stock !== undefined ? Number(stock) : Number(existing.stock);
-
-    if (!Number.isFinite(numPrice) || numPrice < 0) {
-      return res.status(400).json({ error: 'Selling price cannot be negative.' });
-    }
-    if (!Number.isFinite(numMrp) || numMrp < 0) {
-      return res.status(400).json({ error: 'MRP cannot be negative.' });
-    }
-    if (hasExplicitMrp && numMrp < numPrice) {
-      return res.status(400).json({ error: 'MRP cannot be less than selling price.' });
-    }
-    if (!Number.isFinite(rawStock) || rawStock < 0) {
-      return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
-    }
-
-    const numStock = Math.round(rawStock * 100) / 100;
-    if (numStock <= 0 && is_active === true) {
-      return res.status(400).json({ error: 'Cannot mark a product with 0 stock as available. Increase stock above 0 first.' });
-    }
-
-    let resolvedIsActive: boolean;
-    if (numStock <= 0) {
-      resolvedIsActive = false;
-    } else if (is_active !== undefined) {
-      resolvedIsActive = Boolean(is_active);
-    } else if (existing.stock <= 0 && numStock > 0) {
-      resolvedIsActive = true;
-    } else {
-      resolvedIsActive = existing.is_active !== false;
-    }
-
-    const discount = numMrp > numPrice && numMrp > 0 ? Math.round(((numMrp - numPrice) / numMrp) * 100) : 0;
-
-    const resolvedType = product_type !== undefined
-      ? normalizeProductType(product_type, unit ? String(unit).trim() : existing.unit)
-      : normalizeProductType(existing.product_type, existing.unit);
-
-    const nextMinOrderQty =
-      min_order_qty !== undefined
-        ? (min_order_qty === null || min_order_qty === '' ? 1 : Number(min_order_qty))
-        : Number(existing.min_order_qty || 1);
-    const nextMaxOrderQty =
-      max_order_qty !== undefined
-        ? (max_order_qty === null || max_order_qty === '' ? null : Number(max_order_qty))
-        : (existing.max_order_qty ?? null);
-
-    if (!Number.isFinite(nextMinOrderQty) || nextMinOrderQty <= 0) {
-      return res.status(400).json({ error: 'Minimum order quantity must be greater than 0.' });
-    }
-    if (resolvedType === 'packaged' && !Number.isInteger(nextMinOrderQty)) {
-      return res.status(400).json({ error: 'Minimum order quantity must be a whole number for packaged items.' });
-    }
-    if (nextMaxOrderQty !== null) {
-      if (!Number.isFinite(nextMaxOrderQty) || nextMaxOrderQty <= 0) {
-        return res.status(400).json({ error: 'Maximum order quantity must be greater than 0.' });
-      }
-      if (resolvedType === 'packaged' && !Number.isInteger(nextMaxOrderQty)) {
-        return res.status(400).json({ error: 'Maximum order quantity must be a whole number for packaged items.' });
-      }
-      if (nextMaxOrderQty < nextMinOrderQty) {
-        return res.status(400).json({ error: 'Maximum order quantity cannot be less than minimum order quantity.' });
-      }
-    }
-
-    let slabsPatch: Record<string, any> = {};
-    if (pricing_slabs !== undefined) {
-      const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
-      if (!slabCheck.valid) {
-        return res.status(400).json({ error: slabCheck.error });
-      }
-      slabsPatch = { pricing_slabs: slabCheck.slabs };
-    }
-
-    const cleanImageUrl = image_url !== undefined ? (image_url ? sanitizeImageValue(image_url) : null) : existing.image_url;
-    if (cleanImageUrl && image_url !== undefined) {
-      await storeImagesRepo.findOrCreate(store.id, cleanImageUrl).catch(() => {});
-    }
-
-    const updated = await productsRepo.update(id, {
-      ...resolvedCategoryPatch,
-      ...(name ? { name: String(name).trim() } : {}),
-      ...(brand !== undefined ? { brand: brand ? String(brand).trim().slice(0, 80) : null } : {}),
-      ...(unit ? { unit: String(unit).trim() } : {}),
-      ...(price !== undefined ? { price: numPrice } : {}),
-      ...(mrp !== undefined || price !== undefined ? { mrp: numMrp } : {}),
-      discount_percent: discount,
-      ...(stock !== undefined ? { stock: numStock } : {}),
-      image_url: cleanImageUrl,
-      ...(description !== undefined ? { description: description ? String(description).trim() : null } : {}),
-      is_active: resolvedIsActive,
-      product_type: resolvedType,
-      ...(min_order_qty !== undefined ? { min_order_qty: nextMinOrderQty } : {}),
-      ...(max_order_qty !== undefined ? { max_order_qty: nextMaxOrderQty } : {}),
-      ...slabsPatch
-    });
-
-    await logAudit(req.user!.id, 'store_owner', 'STORE_PRODUCT_UPDATED', 'products', id, `Store ${store.name} updated product #${id}`);
-    res.json(sanitizeProductForCustomer(updated!));
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.put('/api/store-owner/products/:id/stock', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    if (store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(403).json({ error: 'Your store must be approved and active to update inventory.' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    const existing = await productsRepo.findById(id);
-    if (!existing || existing.is_deleted) {
-      return res.status(404).json({ error: 'Product not found.' });
-    }
-    if (existing.store_id !== store.id) {
-      return res.status(403).json({ error: 'Forbidden: You can only adjust inventory belonging to your own store.' });
-    }
-
-    const rawStock = req.body?.stock;
-    if (rawStock === undefined || rawStock === null || rawStock === '') {
-      return res.status(400).json({ error: 'Stock quantity is required.' });
-    }
-    const parsedStock = Number(rawStock);
-    if (!Number.isFinite(parsedStock) || parsedStock < 0) {
-      return res.status(400).json({ error: 'Stock quantity cannot be negative.' });
-    }
-    const newStock = Math.round(parsedStock * 100) / 100;
-    if (newStock <= 0 && req.body?.is_active === true) {
-      return res.status(400).json({ error: 'Cannot mark a product with 0 stock as available.' });
-    }
-
-    const updated = await productsRepo.storeAdjustStock(
-      id,
-      newStock,
-      store.id,
-      typeof req.body?.is_active === 'boolean' ? req.body.is_active : undefined
-    );
-
-    await logAudit(
-      req.user!.id,
-      'store_owner',
-      'STORE_STOCK_UPDATED',
-      'products',
-      id,
-      `Store ${store.name} updated stock for "${existing.name}" to ${newStock}`
-    );
-    res.json(sanitizeProductForCustomer(updated));
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.delete('/api/store-owner/products/:id', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-
-    const id = parseInt(req.params.id, 10);
-    const existing = await productsRepo.findById(id);
-    if (!existing || existing.is_deleted) {
-      return res.status(404).json({ error: 'Product not found.' });
-    }
-    if (existing.store_id !== store.id) {
-      return res.status(403).json({ error: 'Forbidden: You can only delete products belonging to your own store.' });
-    }
-
-    const referencedInOrders = await productsRepo.isProductReferencedInOrders(id);
-    await productsRepo.softDelete(id);
-    await logAudit(req.user!.id, 'store_owner', 'STORE_PRODUCT_DELETED', 'products', id, `Store ${store.name} removed product #${id}`);
-    res.json({
-      message: referencedInOrders
-        ? 'Product is linked to existing orders and has been safely deactivated while preserving order history.'
-        : 'Product deleted successfully.',
-      referenced_in_orders: referencedInOrders
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.get('/api/store-owner/inventory-logs', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    const logs = await productsRepo.listInventoryLogsForStore(store.id, 60);
-    res.json(logs);
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.get('/api/store-owner/orders', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-
-    const orders = await ordersRepo.list({ store_id: store.id });
-    const itemsByOrder = await ordersRepo.listItemsForOrders(orders.map(o => o.id));
-
-    res.json(
-      orders.map(o => {
-        const needsDeliveryAddress =
-          o.fulfillment_type !== 'pickup' && !['delivered', 'cancelled'].includes(o.status);
-        return {
-          ...o,
-          delivery_otp: undefined,
-          pickup_code: undefined,
-          delivery_address:
-            o.fulfillment_type === 'pickup'
-              ? o.delivery_address
-              : needsDeliveryAddress
-                ? o.delivery_address
-                : o.status === 'cancelled'
-                  ? 'Order cancelled — delivery address hidden'
-                  : 'Delivered — street address hidden after fulfillment',
-          landmark: needsDeliveryAddress ? o.landmark : '',
-          customer_lat: needsDeliveryAddress ? o.customer_lat : null,
-          customer_lng: needsDeliveryAddress ? o.customer_lng : null,
-          items: itemsByOrder.get(o.id) || []
-        };
-      })
-    );
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-const ALLOWED_STORE_ORDER_TRANSITIONS: Record<string, string[]> = {
-  placed: ['confirmed', 'cancelled'],
-  confirmed: ['packed', 'cancelled'],
-  packed: ['dispatched', 'cancelled'],
-  dispatched: ['delivered'],
-  delivered: [],
-  cancelled: []
-};
-
-app.put('/api/store-owner/orders/:id/status', requireAuth, requireRole(['store_owner']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const store = await getStoreForOwnerOr404(req.user!.id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-    if (store.approval_status !== 'approved' || store.is_active === false) {
-      return res.status(403).json({ error: 'Your store must be approved and active to manage orders.' });
-    }
-
-    const id = parseInt(req.params.id, 10);
-    const { order } = await ordersRepo.findById(id);
-    if (!order) return res.status(404).json({ error: 'Order not found.' });
-
-    if (order.store_id !== store.id) {
-      return res.status(403).json({ error: 'Forbidden: This order belongs to another store.' });
-    }
-
-    const { status, rejection_reason, pickup_code } = req.body;
-    if (!['confirmed', 'packed', 'dispatched', 'delivered', 'cancelled'].includes(status)) {
-      return res.status(400).json({ error: 'Invalid order status.' });
-    }
-
-    const allowedNext = ALLOWED_STORE_ORDER_TRANSITIONS[order.status] || [];
-    if (!allowedNext.includes(status)) {
-      return res.status(400).json({
-        error: `Invalid order status transition from "${order.status}" to "${status}".`
-      });
-    }
-
-    if (status === 'cancelled') {
-      const adminUsers = await usersRepo.listAdmins();
-      const reason = rejection_reason?.trim() || `Rejected by ${store.name}`;
-      const cancelled = await ordersRepo.cancelOrderTransactional(
-        id,
-        reason,
-        { id: req.user!.id, name: store.name, role: 'store_owner' },
-        adminUsers
-      );
-      await logAudit(req.user!.id, 'store_owner', 'STORE_ORDER_REJECTED', 'orders', id, `Store ${store.name} rejected order #${order.order_number}`);
-      return res.json({ ...cancelled, pickup_code: undefined, delivery_otp: undefined });
-    }
-
-    if (status === 'delivered' && order.fulfillment_type === 'pickup') {
-      const code = String(pickup_code || '').trim();
-      if (!code) {
-        return res.status(400).json({ error: 'Please enter the customer 6-digit pickup code to complete this pickup order.' });
-      }
-      const completed = await ordersRepo.verifyPickupAndComplete(id, store.id, code, store.name);
-      await logAudit(req.user!.id, 'store_owner', 'STORE_PICKUP_VERIFIED', 'orders', id, `Store ${store.name} verified pickup code and completed order #${order.order_number}`);
-      return res.json({ ...completed, pickup_code: undefined, delivery_otp: undefined });
-    }
-
-    const extra =
-      status === 'delivered'
-        ? { payment_status: 'paid' as const, cod_collected: true, cod_collected_at: new Date().toISOString() }
-        : undefined;
-
-    const updated = await ordersRepo.updateStatus(id, status, extra);
-    await logAudit(req.user!.id, 'store_owner', 'STORE_ORDER_STATUS', 'orders', id, `Store ${store.name} marked order #${order.order_number} as ${status}`);
-    res.json(updated ? { ...updated, pickup_code: undefined, delivery_otp: undefined } : updated);
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-// ----------------------------------------------------
-// Complaints / Reported Problems (Customers & Store Owners -> Admin)
+// Complaints / Reported Problems (Customers & Delivery Boys -> Admin)
 // ----------------------------------------------------
 app.post('/api/complaints', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { subject, description, store_id, order_id, product_id } = req.body;
+    const { subject, description, order_id, product_id } = req.body;
     if (!subject?.trim() || !description?.trim()) {
       return res.status(400).json({ error: 'Subject and problem description are required.' });
-    }
-
-    let storeName: string | null = null;
-    if (store_id) {
-      const st = await storesRepo.findById(Number(store_id));
-      if (!st) {
-        return res.status(404).json({ error: 'Referenced store not found.' });
-      }
-      storeName = st.name;
     }
 
     let orderNumber: string | null = null;
@@ -3392,11 +2798,8 @@ app.post('/api/complaints', requireAuth, async (req: AuthenticatedRequest, res: 
       if (req.user!.role === 'customer' && order.customer_id !== req.user!.id) {
         return res.status(403).json({ error: 'Forbidden: You can only report issues on your own orders.' });
       }
-      if (req.user!.role === 'store_owner') {
-        const myStore = await storesRepo.findByOwnerId(req.user!.id);
-        if (!myStore || order.store_id !== myStore.id) {
-          return res.status(403).json({ error: 'Forbidden: You can only report issues on orders belonging to your store.' });
-        }
+      if (req.user!.role === 'rider' && order.rider_id !== req.user!.id) {
+        return res.status(403).json({ error: 'Forbidden: You can only report issues on orders assigned to you.' });
       }
       orderNumber = order.order_number;
     }
@@ -3415,8 +2818,8 @@ app.post('/api/complaints', requireAuth, async (req: AuthenticatedRequest, res: 
       reporter_name: req.user!.name,
       reporter_phone: req.user!.phone,
       reporter_role: req.user!.role,
-      store_id: store_id ? Number(store_id) : null,
-      store_name: storeName,
+      store_id: null,
+      store_name: 'S Kirana',
       order_id: order_id ? Number(order_id) : null,
       order_number: orderNumber,
       product_id: product_id ? Number(product_id) : null,
@@ -3451,136 +2854,6 @@ app.get('/api/complaints/my', requireAuth, async (req: AuthenticatedRequest, res
     res.json(list);
   } catch (err: any) {
     res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-// ----------------------------------------------------
-// Admin Marketplace Control Routes (Stores, Customers, Categories, Complaints)
-// ----------------------------------------------------
-app.get('/api/admin/stores', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const stores = await storesRepo.listAll();
-    const products = await productsRepo.list({ includeInactive: true, includeWholesale: false });
-    const orders = await ordersRepo.list();
-
-    const prodCounts: Record<number, number> = {};
-    for (const p of products) {
-      if (p.store_id) prodCounts[p.store_id] = (prodCounts[p.store_id] || 0) + 1;
-    }
-    const orderCounts: Record<number, number> = {};
-    for (const o of orders) {
-      if (o.store_id) orderCounts[o.store_id] = (orderCounts[o.store_id] || 0) + 1;
-    }
-
-    res.json(
-      stores.map(s => ({
-        ...s,
-        product_count: prodCounts[s.id] || 0,
-        order_count: orderCounts[s.id] || 0
-      }))
-    );
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.get('/api/admin/stores/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const store = await storesRepo.findById(id);
-    if (!store) return res.status(404).json({ error: 'Store not found.' });
-
-    const [products, orders, allComplaints] = await Promise.all([
-      productsRepo.list({ store_id: id, includeInactive: true, includeWholesale: false }),
-      ordersRepo.list({ store_id: id }),
-      complaintsRepo.listAll()
-    ]);
-    const itemsMap = await ordersRepo.listItemsForOrders(orders.map(o => o.id));
-
-    const enrichedOrders = orders.map(o => ({
-      ...o,
-      customer_phone: maskPhone(o.customer_phone),
-      delivery_address: maskAddress(o.delivery_address),
-      delivery_otp: undefined,
-      pickup_code: undefined,
-      items: itemsMap.get(o.id) || []
-    }));
-    const storeComplaints = allComplaints.filter(c => c.store_id === id);
-
-    res.json({
-      store: {
-        ...store,
-        product_count: products.length,
-        order_count: orders.length
-      },
-      products,
-      orders: enrichedOrders,
-      complaints: storeComplaints
-    });
-  } catch (err: any) {
-    res.status(500).json({ error: safeServerError(err) });
-  }
-});
-
-app.put('/api/admin/stores/:id/approval', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const { approval_status, rejection_reason } = req.body;
-    if (!['approved', 'rejected', 'pending'].includes(approval_status)) {
-      return res.status(400).json({ error: 'Invalid approval status.' });
-    }
-
-    const existing = await storesRepo.findById(id);
-    if (!existing) return res.status(404).json({ error: 'Store not found.' });
-
-    const updated = await storesRepo.update(id, {
-      approval_status,
-      rejection_reason: approval_status === 'rejected' ? (rejection_reason?.trim() || 'Not approved by Admin') : null,
-      ...(approval_status === 'approved' ? { is_active: true } : {})
-    });
-
-    await notificationsRepo.create({
-      user_id: existing.owner_id,
-      title: approval_status === 'approved' ? 'Store Approved! 🎉' : 'Store Registration Update',
-      message:
-        approval_status === 'approved'
-          ? `Congratulations! ${existing.name} is now approved and live for nearby customers on FMP Supermart.`
-          : `Your store registration for ${existing.name} was ${approval_status}. ${rejection_reason || ''}`,
-      type: 'store'
-    });
-
-    await logAudit(req.user!.id, 'admin', 'STORE_APPROVAL_UPDATED', 'stores', id, `Set store ${existing.name} approval to ${approval_status}`);
-    res.json(updated);
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
-  }
-});
-
-app.put('/api/admin/stores/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const { is_active } = req.body;
-    const existing = await storesRepo.findById(id);
-    if (!existing) return res.status(404).json({ error: 'Store not found.' });
-
-    if (Boolean(is_active) && existing.approval_status !== 'approved') {
-      return res.status(400).json({ error: 'Only approved stores can be activated.' });
-    }
-
-    const updated = await storesRepo.update(id, { is_active: Boolean(is_active) });
-    await notificationsRepo.create({
-      user_id: existing.owner_id,
-      title: is_active ? 'Store Activated ✅' : 'Store Suspended ⚠️',
-      message: is_active
-        ? `${existing.name} has been reactivated by Admin.`
-        : `${existing.name} has been temporarily deactivated by Admin.`,
-      type: 'store'
-    });
-
-    await logAudit(req.user!.id, 'admin', 'STORE_ACTIVE_TOGGLED', 'stores', id, `Store ${existing.name} is_active=${Boolean(is_active)}`);
-    res.json(updated);
-  } catch (err: any) {
-    res.status(400).json({ error: err.message });
   }
 });
 
@@ -3879,8 +3152,8 @@ async function startServer() {
   });
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`🚀 FMP Supermart server running on port ${PORT} (${isProduction ? 'Production' : 'Development'})`);
-    console.log(`📍 Serving India-Wide Hyperlocal Grocery Marketplace with Cloud Firestore`);
+    console.log(`🚀 S Kirana server running on port ${PORT} (${isProduction ? 'Production' : 'Development'})`);
+    console.log(`📍 Serving S Kirana Grocery Delivery with Cloud Firestore`);
   });
 }
 

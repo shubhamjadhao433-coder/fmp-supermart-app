@@ -6,24 +6,29 @@ import {
   ProductReview,
   AdminStats,
   NotificationItem,
+  DeliverySettings,
   DeliveryQuote,
+  DeliverySlot,
   CartQuoteResponse,
   OsmLocationSuggestion,
   ReverseGeocodeResponse,
-  Store,
-  StoreOwnerStats,
-  StoreServiceType,
-  StoreApprovalStatus,
   Complaint,
   ComplaintStatus,
   SavedAddress,
   PlatformSettings,
   AuditLogEntry,
-  InventoryLogEntry
+  InventoryLogEntry,
+  Supplier,
+  PurchaseOrder,
+  RiderUser,
+  RiderSummary,
+  CodPendingRider,
+  CodReconciliation
 } from '../types.ts';
 
 const LEGACY_TOKEN_KEY = 'fmp_supermart_token';
-const USER_KEY = 'fmp_supermart_user';
+const LEGACY_USER_KEY = 'fmp_supermart_user';
+const USER_KEY = 's_kirana_user';
 
 // Auth token is held strictly in JS memory (never written to localStorage/sessionStorage);
 // persistent reloads authenticate automatically via the server-set HttpOnly cookie.
@@ -34,6 +39,8 @@ function purgeLegacyStoredTokens(): void {
   try {
     localStorage.removeItem(LEGACY_TOKEN_KEY);
     sessionStorage.removeItem(LEGACY_TOKEN_KEY);
+    localStorage.removeItem('s_kirana_token');
+    sessionStorage.removeItem('s_kirana_token');
   } catch {
     // Storage access blocked or restricted
   }
@@ -47,7 +54,6 @@ function sanitizeCachedUser(user: User): User {
     phone: user.phone,
     name: user.name,
     role: user.role,
-    store_id: user.store_id ?? null,
     is_active: user.is_active
   };
 }
@@ -70,7 +76,11 @@ export const authStorage = {
   getUser: (): User | null => {
     if (inMemoryUser) return inMemoryUser;
     try {
-      const raw = localStorage.getItem(USER_KEY) || sessionStorage.getItem(USER_KEY);
+      const raw =
+        localStorage.getItem(USER_KEY) ||
+        sessionStorage.getItem(USER_KEY) ||
+        localStorage.getItem(LEGACY_USER_KEY) ||
+        sessionStorage.getItem(LEGACY_USER_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
         inMemoryUser = parsed;
@@ -88,6 +98,8 @@ export const authStorage = {
       const raw = JSON.stringify(sanitizeCachedUser(user));
       localStorage.setItem(USER_KEY, raw);
       sessionStorage.setItem(USER_KEY, raw);
+      localStorage.removeItem(LEGACY_USER_KEY);
+      sessionStorage.removeItem(LEGACY_USER_KEY);
     } catch {
       // Ignore storage write issues
     }
@@ -98,6 +110,8 @@ export const authStorage = {
     try {
       localStorage.removeItem(USER_KEY);
       sessionStorage.removeItem(USER_KEY);
+      localStorage.removeItem(LEGACY_USER_KEY);
+      sessionStorage.removeItem(LEGACY_USER_KEY);
     } catch {
       // Ignore storage cleanup issues
     }
@@ -121,23 +135,23 @@ async function fetchWithAuth(url: string, options: RequestInit = {}) {
     headers.set('Content-Type', 'application/json');
   }
 
-  // Attach Bearer token when available
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  // Include credentials so HttpOnly cookies are automatically sent & accepted by the browser
   const response = await fetch(url, {
     ...options,
     credentials: 'include',
-    headers,
+    headers
   });
 
   const data = await response.json().catch(() => null);
 
   if (!response.ok) {
-    // If the server explicitly rejected the token as expired or invalid (401), clean up local session
-    if (response.status === 401 && (url.startsWith('/api/auth/me') || url.startsWith('/api/admin') || url.startsWith('/api/store-owner'))) {
+    if (
+      response.status === 401 &&
+      (url.startsWith('/api/auth/me') || url.startsWith('/api/admin') || url.startsWith('/api/rider'))
+    ) {
       authStorage.clearAll();
     }
     throw new Error(data?.error || `Request failed with status ${response.status}`);
@@ -153,12 +167,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload)
     });
-    if (data?.token) {
-      authStorage.setToken(data.token);
-    }
-    if (data?.user) {
-      authStorage.setUser(data.user);
-    }
+    if (data?.token) authStorage.setToken(data.token);
+    if (data?.user) authStorage.setUser(data.user);
     return data;
   },
 
@@ -167,12 +177,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ phone, password })
     });
-    if (data?.token) {
-      authStorage.setToken(data.token);
-    }
-    if (data?.user) {
-      authStorage.setUser(data.user);
-    }
+    if (data?.token) authStorage.setToken(data.token);
+    if (data?.user) authStorage.setUser(data.user);
     return data;
   },
 
@@ -187,7 +193,10 @@ export const api = {
     }
   },
 
-  requestPasswordReset: (phone: string, notes?: string): Promise<{ message: string; support_phone: string; support_address: string }> =>
+  requestPasswordReset: (
+    phone: string,
+    notes?: string
+  ): Promise<{ message: string; support_phone: string; support_address: string }> =>
     fetchWithAuth('/api/auth/forgot-password-request', { method: 'POST', body: JSON.stringify({ phone, notes }) }),
 
   getMe: async (): Promise<{ user: User }> => {
@@ -198,7 +207,14 @@ export const api = {
     return data;
   },
 
-  updateProfile: async (payload: { name?: string; address?: string; landmark?: string; email?: string; city?: string; pincode?: string }): Promise<{ message: string; user: User }> => {
+  updateProfile: async (payload: {
+    name?: string;
+    address?: string;
+    landmark?: string;
+    email?: string;
+    city?: string;
+    pincode?: string;
+  }): Promise<{ message: string; user: User }> => {
     const data = await fetchWithAuth('/api/auth/profile', { method: 'PUT', body: JSON.stringify(payload) });
     if (data?.user) {
       authStorage.setUser(data.user);
@@ -206,36 +222,56 @@ export const api = {
     return data;
   },
 
-  // Catalog
-  getCategories: (): Promise<Category[]> =>
-    fetchWithAuth('/api/categories'),
+  // Public Catalog
+  getCategories: (): Promise<Category[]> => fetchWithAuth('/api/categories'),
 
   getProducts: (params?: { category?: string; search?: string; in_stock?: boolean }): Promise<Product[]> => {
     const q = new URLSearchParams();
     if (params?.category) q.set('category', params.category);
     if (params?.search) q.set('search', params.search);
     if (params?.in_stock) q.set('in_stock', 'true');
-    return fetchWithAuth(`/api/products?${q.toString()}`);
+    const qs = q.toString();
+    return fetchWithAuth(`/api/products${qs ? `?${qs}` : ''}`);
   },
 
-  getAdminProducts: (params?: { category?: string; search?: string; in_stock?: boolean }): Promise<Product[]> => {
-    const q = new URLSearchParams();
-    if (params?.category) q.set('category', params.category);
-    if (params?.search) q.set('search', params.search);
-    if (params?.in_stock) q.set('in_stock', 'true');
-    return fetchWithAuth(`/api/admin/products?${q.toString()}`);
-  },
+  // Delivery Settings, Quotes & Slots
+  getDeliverySettings: (): Promise<DeliverySettings> => fetchWithAuth('/api/settings/delivery'),
 
-  adminUpdateProductStatus: (id: number, is_active: boolean, reason?: string): Promise<Product> =>
-    fetchWithAuth(`/api/admin/products/${id}/status`, {
+  getAdminDeliverySettings: (): Promise<DeliverySettings> => fetchWithAuth('/api/admin/settings/delivery'),
+
+  updateAdminDeliverySettings: (
+    payload: Partial<DeliverySettings>
+  ): Promise<{ message: string; settings: DeliverySettings }> =>
+    fetchWithAuth('/api/admin/settings/delivery', {
       method: 'PUT',
-      body: JSON.stringify({ is_active, reason })
+      body: JSON.stringify(payload)
     }),
 
-  adminDeleteProduct: (id: number): Promise<{ message: string }> =>
-    fetchWithAuth(`/api/admin/products/${id}`, { method: 'DELETE' }),
+  calculateDeliveryFee: (customer_lat: number, customer_lng: number, subtotal?: number): Promise<DeliveryQuote> =>
+    fetchWithAuth('/api/delivery/calculate-fee', {
+      method: 'POST',
+      body: JSON.stringify({ customer_lat, customer_lng, ...(typeof subtotal === 'number' ? { subtotal } : {}) })
+    }),
 
+  getDeliverySlots: (): Promise<DeliverySlot[]> => fetchWithAuth('/api/delivery-slots'),
 
+  getAdminDeliverySlots: (): Promise<DeliverySlot[]> => fetchWithAuth('/api/admin/delivery-slots'),
+
+  createAdminDeliverySlot: (payload: {
+    name: string;
+    time_window: string;
+    max_orders_per_slot?: number;
+    display_order?: number;
+  }): Promise<DeliverySlot> =>
+    fetchWithAuth('/api/admin/delivery-slots', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateAdminDeliverySlot: (id: number, payload: Partial<DeliverySlot>): Promise<DeliverySlot> =>
+    fetchWithAuth(`/api/admin/delivery-slots/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  deleteAdminDeliverySlot: (id: number): Promise<{ message: string }> =>
+    fetchWithAuth(`/api/admin/delivery-slots/${id}`, { method: 'DELETE' }),
+
+  // Location Search & Reverse Geocoding
   searchLocations: (query: string, lat?: number, lng?: number): Promise<{ query: string; results: OsmLocationSuggestion[] }> => {
     const q = new URLSearchParams({ q: query });
     if (typeof lat === 'number' && Number.isFinite(lat)) q.set('lat', String(lat));
@@ -255,25 +291,29 @@ export const api = {
     }),
 
   // Favorites
-  getFavorites: (): Promise<Product[]> =>
-    fetchWithAuth('/api/favorites'),
+  getFavorites: (): Promise<Product[]> => fetchWithAuth('/api/favorites'),
 
   toggleFavorite: (productId: number): Promise<{ is_favorite: boolean; message: string }> =>
     fetchWithAuth(`/api/favorites/${productId}`, { method: 'POST' }),
 
   // Reviews
-  getProductReviews: (productId: number): Promise<{ reviews: ProductReview[]; stats: { review_count: number; average_rating: number } }> =>
+  getProductReviews: (
+    productId: number
+  ): Promise<{ reviews: ProductReview[]; stats: { review_count: number; average_rating: number } }> =>
     fetchWithAuth(`/api/products/${productId}/reviews`),
 
-  submitProductReview: (productId: number, rating: number, review_text: string): Promise<{ message: string; review: ProductReview }> =>
+  submitProductReview: (
+    productId: number,
+    rating: number,
+    review_text: string
+  ): Promise<{ message: string; review: ProductReview }> =>
     fetchWithAuth(`/api/products/${productId}/reviews`, {
       method: 'POST',
-      body: JSON.stringify({ rating, review_text }),
+      body: JSON.stringify({ rating, review_text })
     }),
 
   // Saved Addresses
-  getAddresses: (): Promise<SavedAddress[]> =>
-    fetchWithAuth('/api/addresses'),
+  getAddresses: (): Promise<SavedAddress[]> => fetchWithAuth('/api/addresses'),
 
   saveAddress: (payload: {
     label: string;
@@ -294,9 +334,7 @@ export const api = {
   // Orders
   createOrder: (payload: {
     items: { product_id: number; quantity: number }[];
-    store_id?: number | null;
-    fulfillment_type?: 'delivery' | 'pickup';
-    payment_mode?: 'COD' | 'Pay at Store';
+    payment_mode?: 'COD';
     idempotency_key?: string;
     customer_name?: string;
     customer_phone?: string;
@@ -307,23 +345,49 @@ export const api = {
     scheduled_date?: string;
     time_slot?: string;
     tip_amount?: number;
-    customer_lat?: number;
-    customer_lng?: number;
+    customer_lat: number;
+    customer_lng: number;
   }): Promise<{ message: string; order: Order }> =>
     fetchWithAuth('/api/orders', { method: 'POST', body: JSON.stringify(payload) }),
 
-  getOrders: (): Promise<Order[]> =>
-    fetchWithAuth('/api/orders'),
+  getOrders: (): Promise<Order[]> => fetchWithAuth('/api/orders'),
 
-  getOrderDetails: (orderId: number): Promise<Order> =>
-    fetchWithAuth(`/api/orders/${orderId}`),
+  getOrderDetails: (orderId: number): Promise<Order> => fetchWithAuth(`/api/orders/${orderId}`),
 
   cancelOrder: (orderId: number, reason?: string): Promise<{ message: string; order: Order }> =>
     fetchWithAuth(`/api/orders/${orderId}/cancel`, { method: 'POST', body: JSON.stringify({ reason }) }),
 
+  // Admin Order Workflow
+  updateOrderStatus: (
+    orderId: number,
+    status: 'confirmed' | 'packed' | 'dispatched' | 'delivered' | 'cancelled',
+    rejection_reason?: string
+  ): Promise<Order> =>
+    fetchWithAuth(`/api/orders/${orderId}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ status, rejection_reason })
+    }),
+
+  assignOrderRider: (orderId: number, rider_id: number): Promise<Order> =>
+    fetchWithAuth(`/api/orders/${orderId}/assign-rider`, {
+      method: 'PUT',
+      body: JSON.stringify({ rider_id })
+    }),
+
+  overrideOrderDeliveryFee: (orderId: number, delivery_fee: number): Promise<Order> =>
+    fetchWithAuth(`/api/orders/${orderId}/delivery-fee`, {
+      method: 'PUT',
+      body: JSON.stringify({ delivery_fee })
+    }),
+
+  dispatchOrderOtp: (orderId: number, rider_id?: number): Promise<{ message: string; order: Order }> =>
+    fetchWithAuth(`/api/orders/${orderId}/dispatch`, {
+      method: 'POST',
+      body: JSON.stringify(rider_id ? { rider_id } : {})
+    }),
+
   // Notifications
-  getNotifications: (): Promise<NotificationItem[]> =>
-    fetchWithAuth('/api/notifications'),
+  getNotifications: (): Promise<NotificationItem[]> => fetchWithAuth('/api/notifications'),
 
   markNotificationRead: (id: number): Promise<{ success: boolean }> =>
     fetchWithAuth(`/api/notifications/${id}/read`, { method: 'PUT' }),
@@ -331,19 +395,126 @@ export const api = {
   markAllNotificationsRead: (): Promise<{ success: boolean }> =>
     fetchWithAuth('/api/notifications/mark-all-read', { method: 'PUT' }),
 
-  // Admin
-  getAdminStats: (): Promise<AdminStats> =>
-    fetchWithAuth('/api/admin/stats'),
+  // Admin Product & Inventory Management
+  getAdminProducts: (params?: { category?: string; search?: string; in_stock?: boolean }): Promise<Product[]> => {
+    const q = new URLSearchParams();
+    if (params?.category) q.set('category', params.category);
+    if (params?.search) q.set('search', params.search);
+    if (params?.in_stock) q.set('in_stock', 'true');
+    const qs = q.toString();
+    return fetchWithAuth(`/api/admin/products${qs ? `?${qs}` : ''}`);
+  },
 
-  getAdminReports: (): Promise<{ categorySales: any[]; inventoryLogs: any[] }> =>
-    fetchWithAuth('/api/admin/reports'),
+  createAdminProduct: (payload: Partial<Product>): Promise<Product> =>
+    fetchWithAuth('/api/products', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateAdminProduct: (id: number, payload: Partial<Product>): Promise<Product> =>
+    fetchWithAuth(`/api/products/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  updateAdminProductStock: (id: number, stock: number, is_active?: boolean, reason?: string): Promise<Product> =>
+    fetchWithAuth(`/api/products/${id}/stock`, {
+      method: 'PUT',
+      body: JSON.stringify({ stock, ...(typeof is_active === 'boolean' ? { is_active } : {}), ...(reason ? { reason } : {}) })
+    }),
+
+  adminUpdateProductStatus: (id: number, is_active: boolean, reason?: string): Promise<Product> =>
+    fetchWithAuth(`/api/admin/products/${id}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ is_active, reason })
+    }),
+
+  adminDeleteProduct: (id: number): Promise<{ message: string }> =>
+    fetchWithAuth(`/api/admin/products/${id}`, { method: 'DELETE' }),
+
+  getAdminInventoryLogs: (): Promise<InventoryLogEntry[]> => fetchWithAuth('/api/admin/inventory-logs'),
+
+  // Admin Image Library
+  getAdminImages: (): Promise<Array<{ id: string; store_id: number; hash: string; image_url: string; byte_length: number; created_at: string }>> =>
+    fetchWithAuth('/api/admin/images'),
+
+  uploadAdminImage: (image_url: string): Promise<{ id: string; image_url: string; hash: string; deduplicated: boolean }> =>
+    fetchWithAuth('/api/admin/images', { method: 'POST', body: JSON.stringify({ image_url }) }),
+
+  deleteAdminImage: (id: string): Promise<{ message: string }> =>
+    fetchWithAuth(`/api/admin/images/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  // Admin Delivery Boy (Rider) Management
+  getAdminRiders: (): Promise<RiderUser[]> => fetchWithAuth('/api/admin/riders'),
+
+  createAdminRider: (payload: { name: string; phone: string; password: string; address?: string }): Promise<RiderUser> =>
+    fetchWithAuth('/api/admin/riders', { method: 'POST', body: JSON.stringify(payload) }),
+
+  updateAdminRider: (id: number, payload: { name?: string; phone?: string; is_active?: boolean; address?: string }): Promise<RiderUser> =>
+    fetchWithAuth(`/api/admin/riders/${id}`, { method: 'PUT', body: JSON.stringify(payload) }),
+
+  resetRiderPassword: (id: number, new_password: string): Promise<{ message: string }> =>
+    fetchWithAuth(`/api/admin/riders/${id}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ new_password })
+    }),
+
+  // Admin Suppliers & Purchase Orders
+  getSuppliers: (): Promise<Supplier[]> => fetchWithAuth('/api/suppliers'),
+
+  createSupplier: (payload: {
+    name: string;
+    phone: string;
+    contact_person?: string;
+    email?: string;
+    address?: string;
+    city?: string;
+    gst_number?: string;
+  }): Promise<Supplier> => fetchWithAuth('/api/suppliers', { method: 'POST', body: JSON.stringify(payload) }),
+
+  getPurchaseOrders: (): Promise<PurchaseOrder[]> => fetchWithAuth('/api/purchase-orders'),
+
+  createPurchaseOrder: (payload: {
+    supplier_id: number;
+    items: { product_id: number; product_name: string; quantity: number; cost_price: number }[];
+    notes?: string;
+  }): Promise<PurchaseOrder> => fetchWithAuth('/api/purchase-orders', { method: 'POST', body: JSON.stringify(payload) }),
+
+  receivePurchaseOrder: (id: number): Promise<{ message: string; purchase_order: PurchaseOrder }> =>
+    fetchWithAuth(`/api/purchase-orders/${id}/receive`, { method: 'POST' }),
+
+  // Admin COD Reconciliation
+  getAdminCodPending: (): Promise<CodPendingRider[]> => fetchWithAuth('/api/admin/cod-pending'),
+
+  reconcileAdminCod: (
+    rider_id: number,
+    notes?: string
+  ): Promise<{ message: string; reconciliation: CodReconciliation }> =>
+    fetchWithAuth('/api/admin/cod-reconcile', {
+      method: 'POST',
+      body: JSON.stringify({ rider_id, ...(notes ? { notes } : {}) })
+    }),
+
+  // Delivery Boy (Rider) Portal
+  getRiderAssignedOrders: (): Promise<Order[]> => fetchWithAuth('/api/rider/assigned-orders'),
+
+  riderVerifyOtpDeliver: (orderId: number, otp: string): Promise<{ message: string; order: Order }> =>
+    fetchWithAuth(`/api/rider/orders/${orderId}/verify-otp-deliver`, {
+      method: 'POST',
+      body: JSON.stringify({ otp })
+    }),
+
+  riderReportFailed: (orderId: number, reason: string): Promise<{ message: string; order: Order }> =>
+    fetchWithAuth(`/api/rider/orders/${orderId}/report-failed`, {
+      method: 'POST',
+      body: JSON.stringify({ reason })
+    }),
+
+  getRiderCodSummary: (): Promise<RiderSummary> => fetchWithAuth('/api/rider/cod-summary'),
+
+  // Admin Analytics, Customers, Categories, Reviews, Complaints & Settings
+  getAdminStats: (): Promise<AdminStats> => fetchWithAuth('/api/admin/stats'),
+
+  getAdminReports: (): Promise<{ categorySales: any[]; inventoryLogs: any[] }> => fetchWithAuth('/api/admin/reports'),
 
   getAdminAuditLogs: (limit = 100): Promise<AuditLogEntry[]> =>
     fetchWithAuth(`/api/admin/audit-logs?limit=${encodeURIComponent(String(limit))}`),
 
-
-  getPasswordResetRequests: (): Promise<any[]> =>
-    fetchWithAuth('/api/admin/password-reset-requests'),
+  getPasswordResetRequests: (): Promise<any[]> => fetchWithAuth('/api/admin/password-reset-requests'),
 
   adminResetUserPassword: (phone: string, new_password: string, request_id?: number): Promise<{ message: string }> =>
     fetchWithAuth('/api/admin/reset-user-password', {
@@ -351,9 +522,7 @@ export const api = {
       body: JSON.stringify({ phone, new_password, request_id })
     }),
 
-
-  getAdminReviews: (): Promise<ProductReview[]> =>
-    fetchWithAuth('/api/admin/reviews'),
+  getAdminReviews: (): Promise<ProductReview[]> => fetchWithAuth('/api/admin/reviews'),
 
   moderateReview: (id: number, status: 'approved' | 'rejected'): Promise<ProductReview> =>
     fetchWithAuth(`/api/admin/reviews/${id}/status`, { method: 'PUT', body: JSON.stringify({ status }) }),
@@ -361,184 +530,14 @@ export const api = {
   deleteReview: (id: number): Promise<{ success: boolean }> =>
     fetchWithAuth(`/api/admin/reviews/${id}`, { method: 'DELETE' }),
 
-
-  // Marketplace: Public Store Discovery & Self-Registration
-  registerStore: async (payload: {
-    owner_name: string;
-    phone: string;
-    password: string;
-    store_name: string;
-    email?: string;
-    description?: string;
-    address: string;
-    landmark?: string;
-    locality?: string;
-    village?: string;
-    city?: string;
-    district?: string;
-    state?: string;
-    pincode?: string;
-    lat: number;
-    lng: number;
-    photos?: string[];
-    opening_hours: string;
-    service_type: StoreServiceType;
-    delivery_radius_km?: number;
-    delivery_fee?: number;
-    min_order_amount?: number;
-  }): Promise<{ message: string; token: string; user: User; store: Store }> => {
-    const data = await fetchWithAuth('/api/stores/register', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
-    if (data?.token) authStorage.setToken(data.token);
-    if (data?.user) authStorage.setUser(data.user);
-    return data;
-  },
-
-  getNearbyStores: (params?: {
-    lat?: number;
-    lng?: number;
-    search?: string;
-    locality?: string;
-    village?: string;
-    city?: string;
-    state?: string;
-    district?: string;
-    pincode?: string;
-  }): Promise<Store[]> => {
-    const q = new URLSearchParams();
-    if (typeof params?.lat === 'number' && Number.isFinite(params.lat)) q.set('lat', String(params.lat));
-    if (typeof params?.lng === 'number' && Number.isFinite(params.lng)) q.set('lng', String(params.lng));
-    if (params?.search) q.set('search', params.search);
-    if (params?.locality) q.set('locality', params.locality);
-    if (params?.village) q.set('village', params.village);
-    if (params?.city) q.set('city', params.city);
-    if (params?.state) q.set('state', params.state);
-    if (params?.district) q.set('district', params.district);
-    if (params?.pincode) q.set('pincode', params.pincode);
-    return fetchWithAuth(`/api/stores/nearby?${q.toString()}`);
-  },
-
-  getStoreDetails: (storeId: number, lat?: number, lng?: number): Promise<Store> => {
-    const q = new URLSearchParams();
-    if (typeof lat === 'number' && Number.isFinite(lat)) q.set('lat', String(lat));
-    if (typeof lng === 'number' && Number.isFinite(lng)) q.set('lng', String(lng));
-    const qs = q.toString();
-    return fetchWithAuth(`/api/stores/${storeId}${qs ? `?${qs}` : ''}`);
-  },
-
-  getStoreProducts: (storeId: number, params?: { category?: string; search?: string; in_stock?: boolean }): Promise<Product[]> => {
-    const q = new URLSearchParams();
-    if (params?.category) q.set('category', params.category);
-    if (params?.search) q.set('search', params.search);
-    if (params?.in_stock) q.set('in_stock', 'true');
-    return fetchWithAuth(`/api/stores/${storeId}/products?${q.toString()}`);
-  },
-
-  calculateStoreDeliveryQuote: (storeId: number, customer_lat: number, customer_lng: number): Promise<DeliveryQuote> =>
-    fetchWithAuth(`/api/stores/${storeId}/delivery-quote`, {
-      method: 'POST',
-      body: JSON.stringify({ customer_lat, customer_lng })
-    }),
-
-  // Store Owner Dashboard
-  getMyStore: (): Promise<{
-    store: Store;
-    stats: StoreOwnerStats;
-  }> => fetchWithAuth('/api/store-owner/my-store'),
-
-  updateMyStore: (payload: Partial<Store>): Promise<{ message: string; store: Store }> =>
-    fetchWithAuth('/api/store-owner/my-store', { method: 'PUT', body: JSON.stringify(payload) }),
-
-  getStoreOwnerProducts: (): Promise<Product[]> =>
-    fetchWithAuth('/api/store-owner/products'),
-
-  getStoreOwnerImages: (): Promise<Array<{ id: string; store_id: number; hash: string; image_url: string; byte_length: number; created_at: string }>> =>
-    fetchWithAuth('/api/store-owner/images'),
-
-  uploadStoreOwnerImage: (image_url: string): Promise<{ id: string; image_url: string; hash: string; deduplicated: boolean }> =>
-    fetchWithAuth('/api/store-owner/upload-image', {
-      method: 'POST',
-      body: JSON.stringify({ image_url })
-    }),
-
-  deleteStoreOwnerImage: (id: string): Promise<{ message: string }> =>
-    fetchWithAuth(`/api/store-owner/images/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
-    }),
-
-  createStoreOwnerProduct: (product: Partial<Product>): Promise<Product> =>
-    fetchWithAuth('/api/store-owner/products', { method: 'POST', body: JSON.stringify(product) }),
-
-  updateStoreOwnerProduct: (id: number, product: Partial<Product>): Promise<Product> =>
-    fetchWithAuth(`/api/store-owner/products/${id}`, { method: 'PUT', body: JSON.stringify(product) }),
-
-  updateStoreOwnerProductStock: (id: number, stock: number, is_active?: boolean): Promise<Product> =>
-    fetchWithAuth(`/api/store-owner/products/${id}/stock`, {
-      method: 'PUT',
-      body: JSON.stringify({ stock, ...(typeof is_active === 'boolean' ? { is_active } : {}) })
-    }),
-
-  deleteStoreOwnerProduct: (id: number): Promise<{ message: string }> =>
-    fetchWithAuth(`/api/store-owner/products/${id}`, { method: 'DELETE' }),
-
-  getStoreOwnerInventoryLogs: (): Promise<InventoryLogEntry[]> =>
-    fetchWithAuth('/api/store-owner/inventory-logs'),
-
-  getStoreOwnerOrders: (): Promise<Order[]> =>
-    fetchWithAuth('/api/store-owner/orders'),
-
-  updateStoreOwnerOrderStatus: (
-    orderId: number,
-    status: 'confirmed' | 'packed' | 'dispatched' | 'delivered' | 'cancelled',
-    rejection_reason?: string,
-    pickup_code?: string
-  ): Promise<Order> =>
-    fetchWithAuth(`/api/store-owner/orders/${orderId}/status`, {
-      method: 'PUT',
-      body: JSON.stringify({ status, rejection_reason, pickup_code })
-    }),
-
-  // Complaints / Reported Problems
   submitComplaint: (payload: {
     subject: string;
     description: string;
-    store_id?: number | null;
     order_id?: number | null;
     product_id?: number | null;
-  }): Promise<Complaint> =>
-    fetchWithAuth('/api/complaints', { method: 'POST', body: JSON.stringify(payload) }),
+  }): Promise<Complaint> => fetchWithAuth('/api/complaints', { method: 'POST', body: JSON.stringify(payload) }),
 
-  getMyComplaints: (): Promise<Complaint[]> =>
-    fetchWithAuth('/api/complaints/my'),
-
-  // Admin Marketplace Control
-  getAdminStores: (): Promise<(Store & { order_count?: number })[]> =>
-    fetchWithAuth('/api/admin/stores'),
-
-  getAdminStoreDetails: (storeId: number): Promise<{
-    store: Store & { order_count?: number; product_count?: number };
-    products: Product[];
-    orders: Order[];
-    complaints: Complaint[];
-  }> => fetchWithAuth(`/api/admin/stores/${storeId}`),
-
-  updateStoreApproval: (
-    storeId: number,
-    approval_status: StoreApprovalStatus,
-    rejection_reason?: string
-  ): Promise<Store> =>
-    fetchWithAuth(`/api/admin/stores/${storeId}/approval`, {
-      method: 'PUT',
-      body: JSON.stringify({ approval_status, rejection_reason })
-    }),
-
-  toggleStoreStatus: (storeId: number, is_active: boolean): Promise<Store> =>
-    fetchWithAuth(`/api/admin/stores/${storeId}/status`, {
-      method: 'PUT',
-      body: JSON.stringify({ is_active })
-    }),
+  getMyComplaints: (): Promise<Complaint[]> => fetchWithAuth('/api/complaints/my'),
 
   getAdminCustomers: (): Promise<(User & { order_count: number; total_spent: number; masked_phone?: string; masked_address?: string | null })[]> =>
     fetchWithAuth('/api/admin/customers'),
@@ -555,8 +554,7 @@ export const api = {
       body: JSON.stringify({ is_active })
     }),
 
-  getAdminCategories: (): Promise<Category[]> =>
-    fetchWithAuth('/api/admin/categories'),
+  getAdminCategories: (): Promise<Category[]> => fetchWithAuth('/api/admin/categories'),
 
   createAdminCategory: (payload: { name: string; description?: string; image_url?: string; display_order?: number }): Promise<Category> =>
     fetchWithAuth('/api/admin/categories', { method: 'POST', body: JSON.stringify(payload) }),
@@ -567,8 +565,7 @@ export const api = {
   deleteAdminCategory: (id: number): Promise<{ message: string }> =>
     fetchWithAuth(`/api/admin/categories/${id}`, { method: 'DELETE' }),
 
-  getAdminComplaints: (): Promise<Complaint[]> =>
-    fetchWithAuth('/api/admin/complaints'),
+  getAdminComplaints: (): Promise<Complaint[]> => fetchWithAuth('/api/admin/complaints'),
 
   updateAdminComplaint: (id: number, status: ComplaintStatus, admin_notes?: string): Promise<Complaint> =>
     fetchWithAuth(`/api/admin/complaints/${id}`, {
@@ -576,12 +573,13 @@ export const api = {
       body: JSON.stringify({ status, admin_notes })
     }),
 
-  getAdminPlatformSettings: (): Promise<PlatformSettings> =>
-    fetchWithAuth('/api/admin/settings/platform'),
+  getPlatformSettings: (): Promise<PlatformSettings> => fetchWithAuth('/api/settings/platform'),
+
+  getAdminPlatformSettings: (): Promise<PlatformSettings> => fetchWithAuth('/api/admin/settings/platform'),
 
   updateAdminPlatformSettings: (payload: Partial<PlatformSettings>): Promise<{ message: string; settings: PlatformSettings }> =>
     fetchWithAuth('/api/admin/settings/platform', {
       method: 'PUT',
       body: JSON.stringify(payload)
-    }),
+    })
 };

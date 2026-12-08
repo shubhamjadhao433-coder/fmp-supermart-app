@@ -43,7 +43,7 @@ export class LocationServiceUnavailableError extends Error {
   }
 }
 
-const USER_AGENT = 'FMP-Supermart-India/1.0 (https://fmpsupermart.in)';
+const USER_AGENT = 'S-Kirana-India/1.0 (https://skirana.in)';
 
 interface CacheEntry<T> {
   expiresAt: number;

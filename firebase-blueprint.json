@@ -2,14 +2,13 @@
   "entities": {
     "users": {
       "title": "User",
-      "description": "User profile including customers, store owners, and platform administrators",
+      "description": "User profile including customers, delivery riders, and dark-store administrators",
       "type": "object",
       "properties": {
         "phone": { "type": "string", "description": "10-digit mobile number" },
         "name": { "type": "string", "description": "Full name" },
         "email": { "type": "string", "description": "Email address" },
-        "role": { "type": "string", "enum": ["customer", "admin", "store_owner"], "description": "System role" },
-        "store_id": { "type": "number", "description": "Owned store ID for store owners" },
+        "role": { "type": "string", "enum": ["customer", "admin", "rider"], "description": "System role" },
         "address": { "type": "string", "description": "Street address" },
         "landmark": { "type": "string", "description": "Nearby landmark" },
         "city": { "type": "string", "description": "City, town, or village" },
@@ -23,7 +22,7 @@
     },
     "categories": {
       "title": "Category",
-      "description": "Marketplace grocery product category",
+      "description": "S Kirana dark-store grocery category",
       "type": "object",
       "properties": {
         "name": { "type": "string" },
@@ -37,19 +36,20 @@
     },
     "products": {
       "title": "Product",
-      "description": "Store-owned product item listed by an approved kirana or grocery store",
+      "description": "S Kirana dark-store inventory product with pricing, wholesale cost, and optional quantity slabs",
       "type": "object",
       "properties": {
         "name": { "type": "string" },
         "brand": { "type": "string" },
         "category_id": { "type": "number" },
-        "store_id": { "type": "number" },
-        "store_name": { "type": "string" },
+        "supplier_id": { "type": "number" },
         "unit": { "type": "string" },
         "price": { "type": "number" },
         "mrp": { "type": "number" },
+        "purchase_cost": { "type": "number" },
         "discount_percent": { "type": "number" },
         "stock": { "type": "number" },
+        "low_stock_threshold": { "type": "number" },
         "image_url": { "type": "string" },
         "description": { "type": "string" },
         "is_active": { "type": "boolean" },
@@ -60,54 +60,76 @@
         "pricing_slabs": { "type": "array" },
         "created_at": { "type": "string", "format": "date-time" }
       },
-      "required": ["name", "store_id", "price", "stock"]
+      "required": ["name", "price", "stock"]
     },
-    "stores": {
-      "title": "Store",
-      "description": "Independent registered kirana/grocery store in FMP Supermart",
+    "suppliers": {
+      "title": "Supplier",
+      "description": "Wholesale grocery supplier for S Kirana procurement",
       "type": "object",
       "properties": {
-        "owner_id": { "type": "number" },
-        "owner_name": { "type": "string" },
-        "owner_phone": { "type": "string" },
-        "email": { "type": "string" },
         "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "email": { "type": "string" },
         "address": { "type": "string" },
-        "landmark": { "type": "string" },
-        "city": { "type": "string" },
-        "district": { "type": "string" },
-        "state": { "type": "string" },
-        "pincode": { "type": "string" },
-        "lat": { "type": "number" },
-        "lng": { "type": "number" },
-        "logo_url": { "type": "string" },
-        "banner_url": { "type": "string" },
-        "photos": { "type": "array" },
-        "opening_hours": { "type": "string" },
-        "opening_time": { "type": "string" },
-        "closing_time": { "type": "string" },
-        "weekly_closed_days": { "type": "array" },
-        "service_type": { "type": "string", "enum": ["delivery", "pickup", "both"] },
-        "delivery_radius_km": { "type": "number" },
-        "delivery_fee": { "type": "number" },
-        "min_order_amount": { "type": "number" },
-        "delivery_info": { "type": "string" },
-        "approval_status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "gst_number": { "type": "string" },
+        "notes": { "type": "string" },
         "is_active": { "type": "boolean" },
-        "is_open": { "type": "boolean" },
         "created_at": { "type": "string", "format": "date-time" }
       },
-      "required": ["owner_id", "name", "address", "lat", "lng", "service_type", "approval_status"]
+      "required": ["name"]
+    },
+    "purchase_orders": {
+      "title": "PurchaseOrder",
+      "description": "Dark-store stock procurement order sent to wholesale suppliers",
+      "type": "object",
+      "properties": {
+        "po_number": { "type": "string" },
+        "supplier_id": { "type": "number" },
+        "supplier_name": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "received", "cancelled"] },
+        "total_cost": { "type": "number" },
+        "notes": { "type": "string" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "received_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["po_number", "supplier_id", "status", "total_cost"]
+    },
+    "purchase_order_items": {
+      "title": "PurchaseOrderItem",
+      "description": "Line items belonging to a supplier purchase order",
+      "type": "object",
+      "properties": {
+        "purchase_order_id": { "type": "number" },
+        "product_id": { "type": "number" },
+        "product_name": { "type": "string" },
+        "unit": { "type": "string" },
+        "quantity": { "type": "number" },
+        "unit_cost": { "type": "number" },
+        "total_cost": { "type": "number" }
+      },
+      "required": ["purchase_order_id", "product_id", "quantity", "unit_cost"]
+    },
+    "delivery_slots": {
+      "title": "DeliverySlot",
+      "description": "Configurable customer delivery time windows managed by Admin",
+      "type": "object",
+      "properties": {
+        "label": { "type": "string" },
+        "start_time": { "type": "string" },
+        "end_time": { "type": "string" },
+        "max_orders": { "type": "number" },
+        "is_active": { "type": "boolean" }
+      },
+      "required": ["label", "is_active"]
     },
     "complaints": {
       "title": "Complaint",
-      "description": "Customer or store reported problem for admin resolution",
+      "description": "Customer reported order or product issue for admin resolution",
       "type": "object",
       "properties": {
         "reporter_id": { "type": "number" },
         "reporter_name": { "type": "string" },
         "reporter_phone": { "type": "string" },
-        "store_id": { "type": "number" },
         "order_id": { "type": "number" },
         "product_id": { "type": "number" },
         "product_name": { "type": "string" },
@@ -121,16 +143,16 @@
     },
     "orders": {
       "title": "Order",
-      "description": "Single-store customer order (Store-Managed COD Delivery or Pay-at-Store Pickup)",
+      "description": "S Kirana dark-store customer Cash on Delivery order with 4-digit OTP verification",
       "type": "object",
       "properties": {
         "order_number": { "type": "string" },
         "customer_id": { "type": "number" },
         "customer_name": { "type": "string" },
         "customer_phone": { "type": "string" },
-        "store_id": { "type": "number" },
-        "store_name": { "type": "string" },
-        "fulfillment_type": { "type": "string", "enum": ["delivery", "pickup"] },
+        "rider_id": { "type": "number" },
+        "delivery_boy_name": { "type": "string" },
+        "delivery_boy_phone": { "type": "string" },
         "delivery_address": { "type": "string" },
         "landmark": { "type": "string" },
         "pincode": { "type": "string" },
@@ -148,7 +170,7 @@
         "warehouse_lat": { "type": "number" },
         "warehouse_lng": { "type": "number" },
         "delivery_fee_rule": { "type": "string" },
-        "payment_mode": { "type": "string", "enum": ["COD", "Pay at Store"] },
+        "payment_mode": { "type": "string", "enum": ["COD"] },
         "payment_method": { "type": "string" },
         "payment_status": { "type": "string", "enum": ["pending", "paid", "cancelled"] },
         "status": {
@@ -158,22 +180,23 @@
         "delivery_type": { "type": "string" },
         "scheduled_date": { "type": "string" },
         "time_slot": { "type": "string" },
-        "pickup_code": { "type": "string" },
-        "pickup_attempts": { "type": "number" },
-        "status_history": { "type": "array" },
+        "delivery_otp": { "type": "string" },
+        "otp_attempts": { "type": "number" },
         "cod_collected": { "type": "boolean" },
+        "cod_reconciled": { "type": "boolean" },
+        "status_history": { "type": "array" },
         "failure_reason": { "type": "string" },
         "rejection_reason": { "type": "string" },
-        "cancelled_by_role": { "type": "string", "enum": ["customer", "store_owner", "admin"] },
+        "cancelled_by_role": { "type": "string", "enum": ["customer", "admin"] },
         "cancelled_at": { "type": "string", "format": "date-time" },
         "idempotency_key": { "type": "string" },
         "created_at": { "type": "string", "format": "date-time" }
       },
-      "required": ["order_number", "customer_id", "store_id", "total_amount", "status", "payment_mode"]
+      "required": ["order_number", "customer_id", "total_amount", "status", "payment_mode"]
     },
     "order_items": {
       "title": "OrderItem",
-      "description": "Line items associated with a store order",
+      "description": "Line items associated with a customer order",
       "type": "object",
       "properties": {
         "order_id": { "type": "number" },
@@ -191,9 +214,25 @@
       },
       "required": ["order_id", "product_id", "quantity", "price"]
     },
+    "cod_reconciliations": {
+      "title": "CodReconciliation",
+      "description": "Cash-on-Delivery cash settlement receipts reconciled between Admin and Delivery Boys",
+      "type": "object",
+      "properties": {
+        "rider_id": { "type": "number" },
+        "rider_name": { "type": "string" },
+        "amount": { "type": "number" },
+        "order_ids": { "type": "array" },
+        "order_count": { "type": "number" },
+        "notes": { "type": "string" },
+        "reconciled_by": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rider_id", "amount", "order_ids"]
+    },
     "inventory": {
       "title": "InventoryLog",
-      "description": "Transactional log of store product inventory changes",
+      "description": "Transactional log of dark-store product inventory movements",
       "type": "object",
       "properties": {
         "product_id": { "type": "number" },
@@ -208,15 +247,14 @@
     },
     "payment_history": {
       "title": "PaymentHistory",
-      "description": "Order payment lifecycle events (pending COD / Pay at Store, paid, cancelled)",
+      "description": "Order COD payment lifecycle events (pending, paid, cancelled)",
       "type": "object",
       "properties": {
         "order_id": { "type": "number" },
         "order_number": { "type": "string" },
-        "store_id": { "type": "number" },
         "customer_id": { "type": "number" },
         "amount": { "type": "number" },
-        "payment_mode": { "type": "string", "enum": ["COD", "Pay at Store"] },
+        "payment_mode": { "type": "string", "enum": ["COD"] },
         "payment_status": { "type": "string", "enum": ["pending", "paid", "cancelled"] },
         "event": { "type": "string" },
         "created_at": { "type": "string", "format": "date-time" }
@@ -256,7 +294,7 @@
     },
     "notifications": {
       "title": "Notification",
-      "description": "In-app notifications for orders and store alerts",
+      "description": "In-app notifications for orders and admin alerts",
       "type": "object",
       "properties": {
         "user_id": { "type": "number" },
@@ -271,14 +309,16 @@
     },
     "settings": {
       "title": "Settings",
-      "description": "Platform configuration and store visibility rules",
+      "description": "S Kirana dark-store delivery pricing and platform configuration",
       "type": "object",
       "properties": {
         "service_available": { "type": "boolean" },
         "maintenance_message": { "type": "string" },
-        "store_visibility_rule": { "type": "string" },
-        "require_store_approval": { "type": "boolean" },
-        "monetization_enabled": { "type": "boolean" },
+        "platform_name": { "type": "string" },
+        "support_phone": { "type": "string" },
+        "warehouse_lat": { "type": "number" },
+        "warehouse_lng": { "type": "number" },
+        "warehouse_address": { "type": "string" },
         "updated_at": { "type": "string", "format": "date-time" }
       }
     },
@@ -311,7 +351,7 @@
     },
     "store_image_assets": {
       "title": "StoreImageAsset",
-      "description": "Deduplicated store-scoped uploaded image assets stored in Firestore",
+      "description": "Deduplicated admin-uploaded product image assets stored in Firestore",
       "type": "object",
       "properties": {
         "store_id": { "type": "number" },
@@ -357,27 +397,43 @@
   "firestore": {
     "/users/{userId}": {
       "schema": "users",
-      "description": "Customer, Store Owner, and Admin user profiles"
+      "description": "Customer, Delivery Rider, and Admin user profiles"
     },
     "/categories/{categoryId}": {
       "schema": "categories",
-      "description": "Marketplace grocery categories"
+      "description": "S Kirana grocery categories"
     },
     "/products/{productId}": {
       "schema": "products",
-      "description": "Store-owned grocery products with stock"
+      "description": "Dark-store grocery products with stock and pricing slabs"
     },
-    "/stores/{storeId}": {
-      "schema": "stores",
-      "description": "Independent registered grocery & kirana stores"
+    "/suppliers/{supplierId}": {
+      "schema": "suppliers",
+      "description": "Wholesale suppliers"
+    },
+    "/purchase_orders/{poId}": {
+      "schema": "purchase_orders",
+      "description": "Supplier purchase orders"
+    },
+    "/purchase_order_items/{poiId}": {
+      "schema": "purchase_order_items",
+      "description": "Supplier purchase order line items"
+    },
+    "/delivery_slots/{slotId}": {
+      "schema": "delivery_slots",
+      "description": "Customer delivery schedule windows"
     },
     "/orders/{orderId}": {
       "schema": "orders",
-      "description": "Single-store customer orders (COD delivery / Pay at Store pickup)"
+      "description": "Dark-store customer COD delivery orders"
     },
     "/order_items/{itemId}": {
       "schema": "order_items",
       "description": "Items purchased in an order"
+    },
+    "/cod_reconciliations/{recId}": {
+      "schema": "cod_reconciliations",
+      "description": "Delivery rider COD cash settlement records"
     },
     "/inventory/{logId}": {
       "schema": "inventory",
@@ -385,7 +441,7 @@
     },
     "/payment_history/{paymentId}": {
       "schema": "payment_history",
-      "description": "Order payment lifecycle records"
+      "description": "Order COD payment lifecycle records"
     },
     "/order_idempotency/{key}": {
       "schema": "order_idempotency",
@@ -401,7 +457,7 @@
     },
     "/settings/{settingId}": {
       "schema": "settings",
-      "description": "Platform configuration document"
+      "description": "S Kirana configuration documents"
     },
     "/reviews/{reviewId}": {
       "schema": "reviews",
@@ -409,7 +465,7 @@
     },
     "/complaints/{complaintId}": {
       "schema": "complaints",
-      "description": "Customer and store reported problems for admin review"
+      "description": "Customer reported problems for admin review"
     },
     "/favorites/{favoriteId}": {
       "schema": "favorites",
@@ -417,7 +473,7 @@
     },
     "/store_image_assets/{assetId}": {
       "schema": "store_image_assets",
-      "description": "Deduplicated store image uploads"
+      "description": "Deduplicated product image uploads"
     },
     "/audit_logs/{logId}": {
       "schema": "audit_logs",

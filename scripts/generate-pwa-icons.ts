@@ -151,8 +151,8 @@ const svgContent = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512
   <path d="M 160 200 L 352 200 L 336 380 A 16 16 0 0 1 320 396 L 192 396 A 16 16 0 0 1 176 380 Z" fill="#FFFFFF"/>
   <!-- Badge -->
   <circle cx="256" cy="298" r="42" fill="#FBBF24"/>
-  <!-- Text initials FMP -->
-  <text x="256" y="306" font-family="system-ui, -apple-system, sans-serif" font-size="24" font-weight="900" fill="#059669" text-anchor="middle" dominant-baseline="middle">FMP</text>
+  <!-- Text initials SK -->
+  <text x="256" y="306" font-family="system-ui, -apple-system, sans-serif" font-size="28" font-weight="900" fill="#059669" text-anchor="middle" dominant-baseline="middle">SK</text>
 </svg>`;
 fs.writeFileSync(path.join(publicDir, 'icon.svg'), svgContent);
 fs.writeFileSync(path.join(publicDir, 'favicon.ico'), generatePng(32, 32, false));

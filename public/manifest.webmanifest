@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "FMP Supermart - India Hyperlocal Grocery Marketplace",
-  "short_name": "FMP Mart",
-  "description": "India's hyperlocal multi-store grocery and kirana marketplace connecting customers with independent local stores across cities, towns, and villages.",
+  "name": "S Kirana - Online Grocery & Kirana Delivery",
+  "short_name": "S Kirana",
+  "description": "Order fresh groceries, staples, and daily essentials from S Kirana with transparent quantity-slab discounts, scheduled delivery slots, and Cash on Delivery.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

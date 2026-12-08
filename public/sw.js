@@ -1,5 +1,5 @@
-// Service Worker for FMP Supermart PWA
-const CACHE_NAME = 'fmp-supermart-v2';
+// Service Worker for S Kirana PWA
+const CACHE_NAME = 's-kirana-v1';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',

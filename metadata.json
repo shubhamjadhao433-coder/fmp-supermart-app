@@ -1,6 +1,6 @@
 {
-  "name": "FMP Supermart - Karanja Lad Grocery Delivery",
-  "description": "Complete production-ready grocery delivery platform for Karanja Lad, Maharashtra featuring Customer App, Admin Dashboard, and Delivery Boy App with real-time tracking, OTP verification, and inventory control.",
+  "name": "S Kirana - Online Grocery & Kirana Delivery",
+  "description": "S Kirana online grocery delivery platform featuring Customer App, Admin Dashboard, and Delivery Boy App with real-time order tracking, 4-digit OTP delivery verification, supplier purchase orders, COD reconciliation, and inventory control.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

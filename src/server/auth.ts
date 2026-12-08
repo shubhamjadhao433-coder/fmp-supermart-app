@@ -39,8 +39,7 @@ export interface AuthUser {
   id: number;
   phone: string;
   name: string;
-  role: 'customer' | 'admin' | 'rider' | 'store_owner';
-  store_id?: number | null;
+  role: 'customer' | 'admin' | 'rider';
   address?: string;
   landmark?: string;
   pincode?: string;
@@ -69,7 +68,7 @@ export function extractAuthToken(req: Request): string | undefined {
       if (key && val) acc[key] = decodeURIComponent(val);
       return acc;
     }, {});
-    token = cookies['token'] || cookies['fmp_supermart_token'] || cookies['fmp_token'];
+    token = cookies['token'] || cookies['s_kirana_token'] || cookies['fmp_supermart_token'] || cookies['fmp_token'];
   }
 
   return token;
@@ -92,7 +91,6 @@ export function generateToken(user: AuthUser): string {
       phone: user.phone,
       name: user.name,
       role: user.role,
-      store_id: user.store_id ?? null,
       tv: typeof user.token_version === 'number' ? user.token_version : 0
     },
     JWT_SECRET,
@@ -121,8 +119,8 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
       return res.status(401).json({ error: 'User account not found or deactivated.' });
     }
 
-    if (user.role === 'rider') {
-      return res.status(403).json({ error: 'Platform delivery rider accounts have been retired.' });
+    if (!['customer', 'admin', 'rider'].includes(user.role)) {
+      return res.status(403).json({ error: 'Account role is not supported on S Kirana.' });
     }
 
     // Invalidate JWTs revoked via explicit logout or password reset
@@ -146,8 +144,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
       id: user.id,
       phone: user.phone,
       name: user.name,
-      role: user.role,
-      store_id: user.store_id ?? null,
+      role: user.role as AuthUser['role'],
       address: user.address || undefined,
       landmark: user.landmark || undefined,
       pincode: user.pincode,
@@ -159,7 +156,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   }
 }
 
-export function requireRole(allowedRoles: ('customer' | 'admin' | 'rider' | 'store_owner')[]) {
+export function requireRole(allowedRoles: ('customer' | 'admin' | 'rider')[]) {
   return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!req.user) {
       return res.status(401).json({ error: 'Unauthorized.' });

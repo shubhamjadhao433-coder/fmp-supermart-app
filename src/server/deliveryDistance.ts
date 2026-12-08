@@ -108,7 +108,7 @@ export async function calculateRoadDistanceKm(
       method: 'GET',
       headers: {
         'Accept': 'application/json',
-        'User-Agent': 'FMP-Supermart-India/1.0'
+        'User-Agent': 'S-Kirana-India/1.0'
       },
       signal: controller.signal
     });

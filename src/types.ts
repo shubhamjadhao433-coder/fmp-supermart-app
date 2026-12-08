@@ -1,4 +1,4 @@
-export type UserRole = 'customer' | 'admin' | 'rider' | 'store_owner';
+export type UserRole = 'customer' | 'admin' | 'rider';
 
 export interface User {
   id: number;
@@ -6,83 +6,12 @@ export interface User {
   name: string;
   email?: string;
   role: UserRole;
-  store_id?: number | null;
   address?: string;
   landmark?: string;
   city?: string;
   pincode?: string;
   is_active?: boolean;
   created_at?: string;
-}
-
-export type StoreServiceType = 'delivery' | 'pickup' | 'both';
-export type StoreApprovalStatus = 'pending' | 'approved' | 'rejected';
-
-export interface Store {
-  id: number;
-  owner_id?: number;
-  owner_name?: string;
-  owner_phone?: string;
-  email?: string | null;
-  name: string;
-  description?: string | null;
-  address: string;
-  landmark?: string | null;
-  locality?: string | null;
-  village?: string | null;
-  city: string;
-  district?: string | null;
-  state?: string | null;
-  pincode: string;
-  lat: number;
-  lng: number;
-  logo_url?: string | null;
-  banner_url?: string | null;
-  photos: string[];
-  opening_hours: string;
-  opening_time?: string | null;
-  closing_time?: string | null;
-  weekly_closed_days?: string[];
-  service_type: StoreServiceType;
-  delivery_radius_km: number;
-  delivery_fee: number;
-  min_order_amount: number;
-  delivery_info?: string | null;
-  approval_status: StoreApprovalStatus;
-  rejection_reason?: string | null;
-  is_active: boolean;
-  is_open: boolean;
-  schedule_is_open?: boolean;
-  schedule_note?: string | null;
-  // Future monetization flags (strictly disabled during free launch)
-  featured?: boolean;
-  subscription_tier?: 'free';
-  distance_km?: number | null;
-  within_delivery_radius?: boolean | null;
-  delivery_available?: boolean;
-  pickup_available?: boolean;
-  product_count?: number;
-  available_product_names?: string[];
-  created_at: string;
-  updated_at?: string;
-}
-
-export interface StoreOwnerStats {
-  total_products: number;
-  available_products: number;
-  unavailable_products: number;
-  active_products: number;
-  total_orders: number;
-  new_orders: number;
-  pending_orders: number;
-  active_orders: number;
-  in_progress_orders: number;
-  completed_orders: number;
-  cancelled_orders: number;
-  gross_order_value: number;
-  platform_fee: number;
-  net_earnings: number;
-  total_revenue: number;
 }
 
 export type ComplaintStatus = 'open' | 'in_review' | 'resolved' | 'rejected';
@@ -93,8 +22,6 @@ export interface Complaint {
   reporter_name: string;
   reporter_phone: string;
   reporter_role: string;
-  store_id?: number | null;
-  store_name?: string | null;
   order_id?: number | null;
   order_number?: string | null;
   product_id?: number | null;
@@ -130,7 +57,6 @@ export interface Product {
   category_id: number;
   category_name?: string;
   category_slug?: string;
-  store_id?: number | null;
   store_name?: string | null;
   name: string;
   brand?: string | null;
@@ -187,11 +113,8 @@ export interface Order {
   customer_id: number;
   customer_name: string;
   customer_phone: string;
-  store_id?: number | null;
   store_name?: string | null;
-  store_address?: string | null;
-  store_delivery_info?: string | null;
-  fulfillment_type?: 'delivery' | 'pickup';
+  fulfillment_type?: 'delivery';
   delivery_address: string;
   landmark?: string;
   pincode?: string;
@@ -206,12 +129,10 @@ export interface Order {
   distance_source?: string | null;
   customer_lat?: number | null;
   customer_lng?: number | null;
-  store_lat?: number | null;
-  store_lng?: number | null;
   warehouse_lat?: number | null;
   warehouse_lng?: number | null;
   delivery_fee_rule?: string | null;
-  payment_mode: 'COD' | 'Pay at Store';
+  payment_mode: 'COD';
   payment_method?: string;
   payment_status?: 'pending' | 'paid' | 'cancelled';
   status: 'placed' | 'confirmed' | 'packed' | 'dispatched' | 'delivered' | 'cancelled';
@@ -222,11 +143,10 @@ export interface Order {
   rider_name?: string;
   rider_phone?: string;
   delivery_otp?: string;
-  pickup_code?: string | null;
   otp_attempts?: number;
   failure_reason?: string;
   rejection_reason?: string | null;
-  cancelled_by_role?: 'customer' | 'store_owner' | 'admin' | null;
+  cancelled_by_role?: 'customer' | 'admin' | null;
   cancelled_at?: string | null;
   cod_collected: boolean;
   cod_collected_at?: string;
@@ -283,7 +203,7 @@ export interface PurchaseOrder {
   po_number: string;
   supplier_id: number;
   supplier_name: string;
-  status: 'pending' | 'received' | 'cancelled';
+  status: 'pending' | 'received';
   total_amount: number;
   notes?: string;
   item_count?: number;
@@ -304,11 +224,9 @@ export interface NotificationItem {
 
 export interface AdminPlatformOverview {
   total_customers: number;
-  total_stores: number;
-  approved_stores: number;
-  pending_stores: number;
-  rejected_stores: number;
-  suspended_stores: number;
+  total_riders: number;
+  active_riders: number;
+  total_suppliers: number;
   total_products: number;
   active_products: number;
   total_orders: number;
@@ -349,17 +267,8 @@ export interface PlatformSettings {
   support_phone: string;
   support_email: string;
   city: string;
-  require_store_approval: boolean;
-  store_visibility_rule: 'approved_active_valid_location' | 'approved_active_open_only';
   service_available: boolean;
   maintenance_message: string;
-  // Future monetization architecture flags (strictly disabled during initial free launch)
-  monetization_enabled: boolean;
-  subscriptions_enabled: boolean;
-  featured_stores_enabled: boolean;
-  store_ads_enabled: boolean;
-  admob_enabled: boolean;
-  adsense_enabled: boolean;
   updated_at?: string;
 }
 
@@ -379,13 +288,34 @@ export interface InventoryLogEntry {
   id: number;
   product_id: number;
   product_name: string;
-  store_id?: number | null;
+  unit?: string;
   change_type: string;
   quantity_change: number;
   stock_after: number;
   reference_id?: string | null;
   notes?: string | null;
   created_at: string;
+}
+
+export interface CodReconciliation {
+  id: number;
+  reconciliation_number: string;
+  rider_id: number;
+  rider_name: string;
+  total_amount: number;
+  order_count: number;
+  order_ids: string;
+  reconciled_by: number;
+  notes?: string | null;
+  created_at: string;
+}
+
+export interface CodPendingRider {
+  rider_id: number;
+  rider_name: string;
+  rider_phone: string;
+  unreconciled_order_count: number;
+  total_cash_pending: number;
 }
 
 export interface RiderSummary {
@@ -399,6 +329,7 @@ export interface RiderSummary {
     reconciled_amount: number;
   };
   pendingOrders: Order[];
+  reconciliations?: CodReconciliation[];
 }
 
 export interface PasswordResetRequest {
@@ -413,28 +344,26 @@ export interface PasswordResetRequest {
 }
 
 export interface DeliverySlab {
-  id?: string;
   min_km: number;
   max_km: number;
-  charge_type: 'free' | 'fixed' | 'per_km';
-  charge: number;
-  label?: string;
+  fee: number;
+  label: string;
 }
 
 export interface DeliverySettings {
-  id?: number;
   default_delivery_fee: number;
   handling_fee: number;
-  min_order_amount?: number;
-  delivery_areas?: string;
+  min_order_amount: number;
+  free_delivery_threshold: number;
+  max_delivery_distance_km: number;
+  delivery_pricing_mode: 'slabs' | 'per_km';
+  per_km_rate: number;
+  base_delivery_fee: number;
   warehouse_lat: number;
   warehouse_lng: number;
   warehouse_address: string;
-  delivery_pricing_mode: 'slabs' | 'per_km';
-  per_km_rate: number;
-  free_delivery_up_to_km: number;
-  max_delivery_distance_km: number;
   delivery_slabs: DeliverySlab[];
+  delivery_areas: string[];
   updated_at?: string;
 }
 
@@ -445,12 +374,12 @@ export interface DeliveryQuote {
   distance_source: 'osrm' | 'haversine_fallback';
   delivery_fee: number;
   handling_fee: number;
+  min_order_amount: number;
+  free_delivery_threshold: number;
+  free_delivery_applied: boolean;
   max_delivery_distance_km: number;
   pricing_mode: 'slabs' | 'per_km';
   matched_slab_label?: string;
-  store_lat?: number;
-  store_lng?: number;
-  store_address?: string;
   warehouse_lat: number;
   warehouse_lng: number;
   warehouse_address?: string;
@@ -472,11 +401,9 @@ export interface RiderUser {
   phone: string;
   email?: string;
   address?: string;
-  landmark?: string;
   is_active: boolean;
   active_deliveries: number;
-  total_delivered?: number;
-  unreconciled_orders: number;
+  delivered_count?: number;
   cash_in_hand: number;
 }
 
