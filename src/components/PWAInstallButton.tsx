@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { usePWAInstall } from './usePWAInstall.ts';
-import { Download, Smartphone, X, CheckCircle2 } from 'lucide-react';
+import { Download, Smartphone, X, Share } from 'lucide-react';
 
 interface PWAInstallButtonProps {
   variant?: 'compact' | 'full' | 'banner';
@@ -11,79 +11,67 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   variant = 'compact',
   className = ''
 }) => {
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const { isInstallable, isInstalled, isIOS, isSupported, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
-  const [showDesktopGuide, setShowDesktopGuide] = useState(false);
   const [isDismissed, setIsDismissed] = useState(false);
 
-  // If already installed as PWA or user dismissed the prompt for this session
-  if (isInstalled || isDismissed) {
+  // Show installation UI ONLY when supported and not already installed
+  if (isInstalled || !isSupported || (variant === 'banner' && isDismissed)) {
     return null;
   }
 
-  // If not on iOS and install prompt is not yet ready, show an inline install guide modal
   const handleTrigger = async () => {
     if (isInstallable) {
       await install();
     } else if (isIOS) {
       setShowIOSGuide(true);
-    } else {
-      setShowDesktopGuide(true);
     }
   };
 
-  const renderInstallGuideModal = () => {
-    if (!showIOSGuide && !showDesktopGuide) return null;
-    const isIosModal = showIOSGuide;
+  const renderIOSGuideModal = () => {
+    if (!showIOSGuide) return null;
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-xs">
         <div className="w-full max-w-sm rounded-2xl bg-white p-6 shadow-2xl text-gray-900 border border-gray-100">
-          <div className="w-12 h-12 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center mb-3">
-            <Smartphone className="w-6 h-6" />
+          <div className="flex items-start justify-between gap-2 mb-3">
+            <div className="w-11 h-11 rounded-xl bg-emerald-100 text-emerald-700 flex items-center justify-center">
+              <Smartphone className="w-6 h-6" />
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowIOSGuide(false)}
+              aria-label="Close installation instructions"
+              className="text-gray-400 hover:text-gray-600 p-1 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
           </div>
-          <h3 className="text-base font-bold">
-            {isIosModal
-              ? 'Install S Kirana on iPhone / iPad'
-              : 'Install S Kirana App'}
+          <h3 className="text-base font-bold text-gray-900">
+            Install S Kirana on iPhone / iPad
           </h3>
-          {isIosModal ? (
-            <div className="mt-3 space-y-2 text-xs text-gray-600">
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
-                <p>Tap the <strong>Share</strong> button (box with upward arrow) in the Safari toolbar.</p>
-              </div>
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
-                <p>Scroll down in the share menu and tap <strong>Add to Home Screen</strong>.</p>
-              </div>
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
-                <p>Tap <strong>Add</strong> in the top right corner. The S Kirana icon will appear on your phone!</p>
-              </div>
+          <p className="text-xs text-gray-500 mt-1">
+            Follow these steps in Safari: <strong>Share → Add to Home Screen</strong>
+          </p>
+          <div className="mt-3 space-y-2.5 text-xs text-gray-700">
+            <div className="flex items-start gap-2.5">
+              <span className="font-bold text-emerald-700 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
+              <p className="flex items-center gap-1 flex-wrap">
+                Tap the <Share className="w-3.5 h-3.5 inline text-emerald-700" /> <strong>Share</strong> button in your Safari toolbar.
+              </p>
             </div>
-          ) : (
-            <div className="mt-3 space-y-2 text-xs text-gray-600">
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">1</span>
-                <p>Open your browser menu (<strong>⋮</strong> in Chrome Android or the install icon in the desktop address bar).</p>
-              </div>
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
-                <p>Select <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
-              </div>
-              <div className="flex items-start gap-2">
-                <span className="font-bold text-emerald-600 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
-                <p>Confirm <strong>Install</strong> for full-screen app access and offline catalog browsing.</p>
-              </div>
+            <div className="flex items-start gap-2.5">
+              <span className="font-bold text-emerald-700 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">2</span>
+              <p>Scroll down and tap <strong>Add to Home Screen</strong>.</p>
             </div>
-          )}
+            <div className="flex items-start gap-2.5">
+              <span className="font-bold text-emerald-700 bg-emerald-50 w-5 h-5 rounded-full flex items-center justify-center shrink-0">3</span>
+              <p>Tap <strong>Add</strong> in the top-right corner to install the <strong>S Kirana</strong> app.</p>
+            </div>
+          </div>
           <button
             type="button"
-            onClick={() => {
-              setShowIOSGuide(false);
-              setShowDesktopGuide(false);
-            }}
-            className="mt-5 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 active:scale-98 transition shadow-sm cursor-pointer"
+            onClick={() => setShowIOSGuide(false)}
+            className="mt-5 w-full rounded-xl bg-emerald-600 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 transition shadow-sm cursor-pointer"
           >
             Got It
           </button>
@@ -102,7 +90,9 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
             </div>
             <div className="min-w-0">
               <h4 className="text-xs font-bold leading-tight truncate">Install S Kirana App</h4>
-              <p className="text-[10px] text-emerald-100 leading-tight truncate">Fast neighborhood grocery ordering &amp; offline access</p>
+              <p className="text-[10px] text-emerald-100 leading-tight truncate">
+                {isIOS ? 'Safari: Share → Add to Home Screen' : 'Quick neighborhood grocery ordering on your home screen'}
+              </p>
             </div>
           </div>
 
@@ -113,20 +103,49 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
               className="bg-white text-emerald-800 text-xs font-bold px-3 py-1.5 rounded-lg shadow-sm hover:bg-emerald-50 active:scale-95 transition flex items-center gap-1.5 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Install</span>
+              <span>Install S Kirana App</span>
             </button>
             <button
               type="button"
               onClick={() => setIsDismissed(true)}
               className="text-white/70 hover:text-white p-1 cursor-pointer"
-              aria-label="Dismiss banner"
+              aria-label="Dismiss install banner"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {renderInstallGuideModal()}
+        {renderIOSGuideModal()}
+      </>
+    );
+  }
+
+  if (variant === 'full') {
+    return (
+      <>
+        <button
+          type="button"
+          onClick={handleTrigger}
+          className={`w-full p-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs shadow-sm transition flex items-center justify-between gap-2 cursor-pointer ${className}`}
+        >
+          <div className="flex items-center gap-2.5 text-left min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-white/15 flex items-center justify-center shrink-0">
+              <Download className="w-4 h-4 text-white" />
+            </div>
+            <div className="min-w-0">
+              <div className="font-extrabold text-xs">Install S Kirana App</div>
+              <div className="text-[10px] text-emerald-100 truncate">
+                {isIOS ? 'Share → Add to Home Screen' : 'Install directly on your device'}
+              </div>
+            </div>
+          </div>
+          <span className="bg-white text-emerald-800 px-2.5 py-1 rounded-lg text-[11px] font-extrabold shrink-0">
+            {isIOS ? 'How to Install' : 'Install'}
+          </span>
+        </button>
+
+        {renderIOSGuideModal()}
       </>
     );
   }
@@ -138,13 +157,14 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
         onClick={handleTrigger}
         className={`flex items-center gap-1.5 rounded-lg bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100 active:scale-95 transition font-medium px-2 sm:px-2.5 py-1.5 text-xs shrink-0 cursor-pointer ${className}`}
         title="Install S Kirana App"
-        aria-label="Install App"
+        aria-label="Install S Kirana App"
       >
         <Download className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-        <span className="font-semibold hidden sm:inline">Install App</span>
+        <span className="font-semibold sm:hidden">Install App</span>
+        <span className="font-semibold hidden sm:inline">Install S Kirana App</span>
       </button>
 
-      {renderInstallGuideModal()}
+      {renderIOSGuideModal()}
     </>
   );
 };

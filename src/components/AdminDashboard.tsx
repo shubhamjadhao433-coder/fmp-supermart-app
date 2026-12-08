@@ -123,7 +123,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [platformSettings, setPlatformSettings] = useState<PlatformSettings>({
     platform_name: 'S Kirana',
     support_phone: '9699925206',
-    support_email: 'support@skirana.in',
+    support_email: 'contactfindmyproduct@gmail.com',
     city: 'All India',
     service_available: true,
     maintenance_message: 'S Kirana is temporarily paused for scheduled maintenance. Please check back shortly.'

@@ -534,9 +534,18 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <CheckCircle2 className="w-8 h-8 text-emerald-600 mx-auto" />
                 <h4 className="font-bold text-emerald-900 text-sm">Request Submitted</h4>
                 <p className="text-xs text-emerald-700">{resetSuccessMessage}</p>
-                <div className="pt-2 text-[11px] text-gray-600 bg-white p-2.5 rounded-xl border border-emerald-100">
-                  <span className="font-semibold block text-gray-800">Direct Helpline:</span>
-                  <span>+91 9699925206 (S Kirana Support)</span>
+                <div className="pt-2 text-[11px] text-gray-600 bg-white p-2.5 rounded-xl border border-emerald-100 space-y-1">
+                  <span className="font-semibold block text-gray-800">S Kirana Support Helpline &amp; Email:</span>
+                  <div>
+                    <a href="tel:+919699925206" className="text-emerald-700 hover:underline font-semibold">
+                      +91 9699925206
+                    </a>
+                  </div>
+                  <div>
+                    <a href="mailto:contactfindmyproduct@gmail.com" className="text-emerald-700 hover:underline font-semibold break-all">
+                      contactfindmyproduct@gmail.com
+                    </a>
+                  </div>
                 </div>
                 <button
                   type="button"

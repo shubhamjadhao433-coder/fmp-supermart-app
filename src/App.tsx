@@ -53,6 +53,18 @@ export default function App() {
     return () => window.removeEventListener('hashchange', handleHashChange);
   }, []);
 
+  // Keep browser tab title synced to S Kirana across all routes
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (route === 'admin') {
+      document.title = 'S Kirana Admin Console';
+    } else if (route === 'rider') {
+      document.title = 'S Kirana Delivery Partner';
+    } else {
+      document.title = 'S Kirana - Fresh Groceries & Daily Essentials Delivered';
+    }
+  }, [route]);
+
   // Sync session across browser tabs
   useEffect(() => {
     const handleStorageChange = (e: StorageEvent) => {

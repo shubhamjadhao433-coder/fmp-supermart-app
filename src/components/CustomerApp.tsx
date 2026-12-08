@@ -1251,6 +1251,14 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const servicePaused = platformSettings && platformSettings.service_available === false;
   const warehouseCenterLat = Number(deliverySettings?.warehouse_lat || 20.483);
   const warehouseCenterLng = Number(deliverySettings?.warehouse_lng || 77.49);
+  const rawSupportEmail = String(platformSettings?.support_email || '').trim();
+  const supportEmail =
+    !rawSupportEmail ||
+    /fmpsupermart/i.test(rawSupportEmail) ||
+    rawSupportEmail.toLowerCase() === 'support@skirana.in'
+      ? 'contactfindmyproduct@gmail.com'
+      : rawSupportEmail;
+  const supportPhone = String(platformSettings?.support_phone || '9699925206').trim() || '9699925206';
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col font-sans w-full pb-28 md:pb-12 text-gray-900 selection:bg-emerald-600 selection:text-white">
@@ -1319,7 +1327,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
             {/* Header Right Actions */}
             <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
-              <PWAInstallButton variant="compact" className="hidden md:flex" />
+              <PWAInstallButton variant="compact" />
 
               {/* Favorites (Desktop) */}
               <button
@@ -1944,8 +1952,18 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
             <div>
               <h4 className="font-bold text-gray-900 mb-3 uppercase tracking-wider text-[11px]">Support &amp; Helpline</h4>
               <ul className="space-y-2 text-gray-500">
-                <li>• Helpline: {platformSettings?.support_phone || '9699925206'}</li>
-                <li>• Email: {platformSettings?.support_email || 'support@skirana.in'}</li>
+                <li>
+                  • Helpline:{' '}
+                  <a href={`tel:${supportPhone}`} className="text-emerald-700 hover:underline font-semibold">
+                    {supportPhone}
+                  </a>
+                </li>
+                <li>
+                  • Email:{' '}
+                  <a href={`mailto:${supportEmail}`} className="text-emerald-700 hover:underline font-semibold break-all">
+                    {supportEmail}
+                  </a>
+                </li>
                 <li>• Direct issue reporting inside your Profile</li>
                 <li>• Instant stock restoration on cancelled orders</li>
               </ul>
@@ -2219,6 +2237,22 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
                 {showComplaintForm && (
                   <div className="p-3 bg-gray-50 border-t border-gray-100 space-y-2.5">
+                    <div className="bg-white p-2.5 rounded-lg border border-gray-200 text-[11px] space-y-1">
+                      <div className="font-bold text-gray-800">Direct S Kirana Support</div>
+                      <div className="text-gray-600">
+                        Helpline:{' '}
+                        <a href={`tel:${supportPhone}`} className="text-emerald-700 font-semibold hover:underline">
+                          {supportPhone}
+                        </a>
+                      </div>
+                      <div className="text-gray-600">
+                        Email:{' '}
+                        <a href={`mailto:${supportEmail}`} className="text-emerald-700 font-semibold hover:underline break-all">
+                          {supportEmail}
+                        </a>
+                      </div>
+                    </div>
+
                     <form onSubmit={handleSubmitComplaint} className="space-y-2">
                       <input
                         type="text"
@@ -2278,8 +2312,24 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 )}
               </div>
 
+              <div className="p-3 bg-gray-50 rounded-xl border border-gray-100 space-y-1 text-[11px]">
+                <div className="text-[10px] font-bold uppercase text-gray-400">Customer Support Contact</div>
+                <div className="text-gray-700">
+                  Helpline:{' '}
+                  <a href={`tel:${supportPhone}`} className="text-emerald-700 font-bold hover:underline">
+                    {supportPhone}
+                  </a>
+                </div>
+                <div className="text-gray-700">
+                  Email:{' '}
+                  <a href={`mailto:${supportEmail}`} className="text-emerald-700 font-bold hover:underline break-all">
+                    {supportEmail}
+                  </a>
+                </div>
+              </div>
+
               <div className="pt-1">
-                <PWAInstallButton variant="banner" />
+                <PWAInstallButton variant="full" />
               </div>
             </div>
 

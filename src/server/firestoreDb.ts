@@ -80,6 +80,23 @@ async function ensureCounterMin(sequenceName: string, minVal: number): Promise<v
   } catch {}
 }
 
+let _lastMonotonicNumericId = 0;
+function nextUniqueNumericId(): number {
+  const candidate = Date.now() * 1000 + crypto.randomInt(0, 1000);
+  _lastMonotonicNumericId = candidate > _lastMonotonicNumericId ? candidate : _lastMonotonicNumericId + 1;
+  return _lastMonotonicNumericId;
+}
+
+function makeSlotBookingKey(scheduledDate: string, slotId: number): string {
+  const cleanDate =
+    String(scheduledDate || 'Today')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '_')
+      .slice(0, 64) || 'today';
+  return `${cleanDate}__slot_${slotId}`;
+}
+
 // Normalize document id so legacy docs missing an inline `id` field still get a stable, unique id
 function withDocId<T extends Record<string, any>>(d: { id: string; data: () => any }): T {
   const data = d.data() || {};
@@ -562,9 +579,6 @@ export const productsRepo = {
             (filters?.includeZeroStockUnavailable && Number(p.stock) <= 0))
       );
 
-    const stores = await storesRepo.listAll();
-    const storeMap = new Map(stores.map(s => [s.id, s]));
-
     if (filters?.store_id !== undefined) {
       if (filters.store_id === null) {
         products = products.filter(p => !p.store_id);
@@ -576,11 +590,9 @@ export const productsRepo = {
     const categories = await categoriesRepo.list(true);
     const catMap = new Map(categories.map(c => [c.id, c]));
 
-    // Reviews summary map
-    const reviewsSnap = await getDocs(collection(firestoreDb, 'reviews'));
-    const approvedReviews = reviewsSnap.docs
-      .map(d => d.data())
-      .filter((r: any) => r.status === 'approved');
+    // Reviews summary map (query only approved reviews instead of scanning all reviews)
+    const reviewsSnap = await getDocs(query(collection(firestoreDb, 'reviews'), where('status', '==', 'approved')));
+    const approvedReviews = reviewsSnap.docs.map(d => d.data());
 
     const ratingMap: Record<number, { count: number; sum: number }> = {};
     for (const r of approvedReviews) {
@@ -608,7 +620,6 @@ export const productsRepo = {
       const searchStr = filters.search;
       products = products.filter(p => {
         const cat = catMap.get(p.category_id);
-        const st = p.store_id ? storeMap.get(p.store_id) : null;
         return matchesProductSearch(
           {
             id: p.id,
@@ -617,7 +628,7 @@ export const productsRepo = {
             description: p.description,
             category_name: cat?.name || 'Grocery',
             unit: p.unit,
-            store_name: st?.name || p.store_name || null
+            store_name: p.store_name || 'S Kirana'
           },
           searchStr,
           {
@@ -636,7 +647,6 @@ export const productsRepo = {
 
     return products.map(p => {
       const cat = catMap.get(p.category_id);
-      const st = p.store_id ? storeMap.get(p.store_id) : null;
       const r = ratingMap[p.id];
       const count = r ? r.count : 0;
       const avg = count > 0 ? Number((r.sum / count).toFixed(1)) : 0;
@@ -645,7 +655,7 @@ export const productsRepo = {
       const pricingSlabs = normalizeProductPriceSlabs(p.pricing_slabs, productType === 'loose' ? 'kg' : '');
       const enriched = {
         ...p,
-        store_name: st?.name || p.store_name || null,
+        store_name: p.store_name || 'S Kirana',
         product_type: productType,
         min_order_qty: p.min_order_qty && Number(p.min_order_qty) > 0 ? Number(p.min_order_qty) : 1,
         max_order_qty: p.max_order_qty && Number(p.max_order_qty) > 0 ? Number(p.max_order_qty) : null,
@@ -887,6 +897,7 @@ export interface OrderDoc {
   delivery_type: string;
   scheduled_date: string;
   time_slot: string;
+  delivery_slot_id?: number | null;
   rider_id?: number | null;
   rider_name?: string | null;
   rider_phone?: string | null;
@@ -942,6 +953,13 @@ export const ordersRepo = {
       deliveryType: string;
       scheduledDate: string;
       timeSlot: string;
+      slotMeta?: {
+        id: number;
+        name: string;
+        time_window: string;
+        max_orders_per_slot: number;
+        activeOrderCountBeforeTx?: number;
+      } | null;
       tipAmount: number;
       customerLat: number;
       customerLng: number;
@@ -952,7 +970,7 @@ export const ordersRepo = {
     items: { product_id: number; quantity: number }[],
     adminUsers: UserDoc[]
   ): Promise<{ order: OrderDoc; items: OrderItemDoc[] }> {
-    const orderNumber = `SK-${Date.now().toString().slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
+    const orderNumber = `SK-${Date.now().toString().slice(-6)}-${crypto.randomInt(100, 1000)}`;
     const cleanIdemKey = orderPayload.idempotencyKey
       ? String(orderPayload.idempotencyKey).trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80)
       : '';
@@ -971,11 +989,25 @@ export const ordersRepo = {
         }
       }
 
-      // 0. Read central dark-store delivery settings atomically
+      // 0. Read central dark-store delivery settings & scheduled slot capacity atomically before writes
       const delConfigSnap = await tx.get(doc(firestoreDb, 'settings', 'delivery_config'));
       const deliverySettings = settingsRepo.normalizeDeliverySettings(
         delConfigSnap.exists() ? (delConfigSnap.data() as Partial<DeliverySettingsDoc>) : undefined
       );
+
+      let slotBookingRef: ReturnType<typeof doc> | null = null;
+      let currentSlotCount = 0;
+      if (orderPayload.deliveryType === 'scheduled' && orderPayload.slotMeta) {
+        slotBookingRef = doc(
+          firestoreDb,
+          'slot_bookings',
+          makeSlotBookingKey(orderPayload.scheduledDate, orderPayload.slotMeta.id)
+        );
+        const slotSnap = await tx.get(slotBookingRef);
+        currentSlotCount = slotSnap.exists()
+          ? Math.max(0, Number(slotSnap.data()?.count || 0))
+          : Math.max(0, Number(orderPayload.slotMeta.activeOrderCountBeforeTx || 0));
+      }
 
       // 1. Aggregate & fetch all product docs BEFORE any writes
       const aggregatedMap = new Map<number, number>();
@@ -995,6 +1027,17 @@ export const ordersRepo = {
           return { pid, totalQty, prodSnap };
         })
       );
+
+      if (
+        orderPayload.deliveryType === 'scheduled' &&
+        orderPayload.slotMeta &&
+        orderPayload.slotMeta.max_orders_per_slot > 0 &&
+        currentSlotCount >= orderPayload.slotMeta.max_orders_per_slot
+      ) {
+        throw new Error(
+          `Delivery slot "${orderPayload.slotMeta.time_window}" is full for ${orderPayload.scheduledDate}. Please select another time slot.`
+        );
+      }
 
       let subtotal = 0;
       let regularSubtotal = 0;
@@ -1061,17 +1104,30 @@ export const ordersRepo = {
       const tipAmount = Math.max(0, Math.min(500, Math.round(Number(orderPayload.tipAmount || 0))));
       const totalAmount = Math.round((subtotal + deliveryFee + handlingFee + tipAmount) * 100) / 100;
 
-      // 3. Atomically deduct stock & write inventory logs
+      // 3. Atomically reserve scheduled slot capacity & deduct stock + write inventory logs
+      const nowIso = new Date().toISOString();
+
+      if (slotBookingRef && orderPayload.slotMeta) {
+        tx.set(slotBookingRef, {
+          slot_id: orderPayload.slotMeta.id,
+          slot_name: orderPayload.slotMeta.name,
+          time_window: orderPayload.slotMeta.time_window,
+          scheduled_date: orderPayload.scheduledDate,
+          count: currentSlotCount + 1,
+          updated_at: nowIso
+        });
+      }
+
       for (let vIdx = 0; vIdx < validatedItems.length; vIdx++) {
         const vi = validatedItems[vIdx];
         const newStock = Math.max(0, Math.round((vi.product.stock - vi.requestedQty) * 100) / 100);
         const prodRef = doc(firestoreDb, 'products', String(vi.product.id));
         tx.update(prodRef, {
           stock: newStock,
-          updated_at: new Date().toISOString()
+          updated_at: nowIso
         });
 
-        const logId = Date.now() + vIdx * 1000 + Math.floor(Math.random() * 900);
+        const logId = nextUniqueNumericId();
         const logRef = doc(firestoreDb, 'inventory', String(logId));
         tx.set(logRef, {
           id: logId,
@@ -1081,13 +1137,12 @@ export const ordersRepo = {
           stock_after: newStock,
           reference_id: orderNumber,
           notes: `Reserved for order ${orderNumber}`,
-          created_at: new Date().toISOString()
+          created_at: nowIso
         });
       }
 
       // 4. Create Order Doc (immutable distance, coordinates, slab pricing savings, and fee snapshot)
-      const orderId = Date.now() + Math.floor(Math.random() * 1000);
-      const nowIso = new Date().toISOString();
+      const orderId = nextUniqueNumericId();
 
       const newOrder: OrderDoc = {
         id: orderId,
@@ -1124,6 +1179,7 @@ export const ordersRepo = {
         delivery_type: orderPayload.deliveryType,
         scheduled_date: orderPayload.scheduledDate,
         time_slot: orderPayload.timeSlot,
+        delivery_slot_id: orderPayload.slotMeta?.id ?? null,
         delivery_otp: null,
         otp_expires_at: null,
         otp_attempts: 0,
@@ -1146,7 +1202,7 @@ export const ordersRepo = {
       tx.set(orderRef, newOrder);
 
       // Record initial payment_history event atomically
-      const payId = Date.now() + 300 + Math.floor(Math.random() * 500);
+      const payId = nextUniqueNumericId();
       tx.set(doc(firestoreDb, 'payment_history', String(payId)), {
         id: payId,
         order_id: orderId,
@@ -1171,10 +1227,8 @@ export const ordersRepo = {
 
       // 5. Create Order Items
       const createdItems: OrderItemDoc[] = [];
-      let itemCounter = 0;
       for (const vi of validatedItems) {
-        itemCounter++;
-        const itemId = Date.now() + itemCounter * 1000 + Math.floor(Math.random() * 900);
+        const itemId = nextUniqueNumericId();
         const itemDoc: OrderItemDoc = {
           id: itemId,
           order_id: orderId,
@@ -1196,7 +1250,7 @@ export const ordersRepo = {
       }
 
       // 6. Notifications (Customer + Admins)
-      const custNotifId = Date.now() + 800;
+      const custNotifId = nextUniqueNumericId();
       tx.set(doc(firestoreDb, 'notifications', String(custNotifId)), {
         id: custNotifId,
         user_id: orderPayload.customerId,
@@ -1208,9 +1262,8 @@ export const ordersRepo = {
         created_at: nowIso
       });
 
-      for (let admIdx = 0; admIdx < adminUsers.length; admIdx++) {
-        const adm = adminUsers[admIdx];
-        const admNotifId = Date.now() + 10000 + admIdx * 1000 + Number(adm.id || 0);
+      for (const adm of adminUsers) {
+        const admNotifId = nextUniqueNumericId();
         tx.set(doc(firestoreDb, 'notifications', String(admNotifId)), {
           id: admNotifId,
           user_id: adm.id,
@@ -1300,6 +1353,8 @@ export const ordersRepo = {
     adminUsers: UserDoc[]
   ): Promise<OrderDoc> {
     const orderRef = doc(firestoreDb, 'orders', String(orderId));
+    const itemsSnapPre = await getDocs(query(collection(firestoreDb, 'order_items'), where('order_id', '==', orderId)));
+    const items = itemsSnapPre.docs.map(d => d.data() as OrderItemDoc);
 
     return await runTransaction(firestoreDb, async (tx) => {
       const snap = await tx.get(orderRef);
@@ -1313,30 +1368,43 @@ export const ordersRepo = {
         throw new Error('Order is already out for delivery. Please contact S Kirana support to cancel.');
       }
 
-      // Restore items stock (read ALL product docs before any writes)
-      const itemsQuery = query(collection(firestoreDb, 'order_items'), where('order_id', '==', orderId));
-      const itemsSnap = await getDocs(itemsQuery);
-      const items = itemsSnap.docs.map(d => d.data() as OrderItemDoc);
+      // Read scheduled slot booking doc & all product docs BEFORE any writes
+      const slotBookingRef =
+        order.delivery_type === 'scheduled' && order.delivery_slot_id
+          ? doc(firestoreDb, 'slot_bookings', makeSlotBookingKey(order.scheduled_date, order.delivery_slot_id))
+          : null;
 
-      const prodSnapshots = await Promise.all(
-        items.map(async (item) => {
-          const prodRef = doc(firestoreDb, 'products', String(item.product_id));
-          const prodSnap = await tx.get(prodRef);
-          return { item, prodRef, prodSnap };
-        })
-      );
+      const [slotSnap, prodSnapshots] = await Promise.all([
+        slotBookingRef ? tx.get(slotBookingRef) : Promise.resolve(null),
+        Promise.all(
+          items.map(async (item) => {
+            const prodRef = doc(firestoreDb, 'products', String(item.product_id));
+            const prodSnap = await tx.get(prodRef);
+            return { item, prodRef, prodSnap };
+          })
+        )
+      ]);
 
-      for (let idx = 0; idx < prodSnapshots.length; idx++) {
-        const { item, prodRef, prodSnap } = prodSnapshots[idx];
+      const nowIso = new Date().toISOString();
+
+      if (slotBookingRef && slotSnap && slotSnap.exists()) {
+        const currentCount = Number(slotSnap.data()?.count || 0);
+        tx.update(slotBookingRef, {
+          count: Math.max(0, currentCount - 1),
+          updated_at: nowIso
+        });
+      }
+
+      for (const { item, prodRef, prodSnap } of prodSnapshots) {
         if (prodSnap.exists()) {
           const prod = prodSnap.data() as ProductDoc;
           const restoredStock = Math.round((prod.stock + item.quantity) * 100) / 100;
           tx.update(prodRef, {
             stock: restoredStock,
-            updated_at: new Date().toISOString()
+            updated_at: nowIso
           });
 
-          const logId = Date.now() + idx * 1000 + Math.floor(Math.random() * 900);
+          const logId = nextUniqueNumericId();
           tx.set(doc(firestoreDb, 'inventory', String(logId)), {
             id: logId,
             product_id: item.product_id,
@@ -1345,12 +1413,11 @@ export const ordersRepo = {
             stock_after: restoredStock,
             reference_id: order.order_number,
             notes: `Restored from cancelled order ${order.order_number}`,
-            created_at: new Date().toISOString()
+            created_at: nowIso
           });
         }
       }
 
-      const nowIso = new Date().toISOString();
       const isAdminReject = cancelledBy.role === 'admin';
       const cleanReason = reason?.trim() || (isAdminReject ? `Cancelled by ${cancelledBy.name}` : 'Cancelled by customer');
 
@@ -1371,7 +1438,7 @@ export const ordersRepo = {
       };
       tx.set(orderRef, updatedOrder);
 
-      const payId = Date.now() + 25 + Math.floor(Math.random() * 500);
+      const payId = nextUniqueNumericId();
       tx.set(doc(firestoreDb, 'payment_history', String(payId)), {
         id: payId,
         order_id: orderId,
@@ -1385,8 +1452,7 @@ export const ordersRepo = {
         created_at: nowIso
       });
 
-      // Customer Notification
-      const cNotifId = Date.now() + 10;
+      const cNotifId = nextUniqueNumericId();
       tx.set(doc(firestoreDb, 'notifications', String(cNotifId)), {
         id: cNotifId,
         user_id: order.customer_id,
@@ -1400,9 +1466,8 @@ export const ordersRepo = {
         created_at: nowIso
       });
 
-      // Admin Notifications
       for (const adm of adminUsers) {
-        const aNotifId = Date.now() + 20 + adm.id;
+        const aNotifId = nextUniqueNumericId();
         tx.set(doc(firestoreDb, 'notifications', String(aNotifId)), {
           id: aNotifId,
           user_id: adm.id,
@@ -1432,184 +1497,222 @@ export const ordersRepo = {
     }
   ): Promise<OrderDoc | null> {
     const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const order = snap.data() as OrderDoc;
-    const nowIso = new Date().toISOString();
-    const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
-    const { actor_role, note, ...fieldExtras } = extra || {};
-    const updated: OrderDoc = {
-      ...order,
-      status,
-      ...(status === 'delivered' ? { payment_status: 'paid' as const, cod_collected: true, cod_collected_at: fieldExtras.cod_collected_at || nowIso } : {}),
-      ...fieldExtras,
-      status_history: [
-        ...existingHistory,
-        { status, at: nowIso, actor_role: actor_role || 'admin', note: note || `Order marked ${status}` }
-      ],
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
+    return await runTransaction(firestoreDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const order = snap.data() as OrderDoc;
+      if (['delivered', 'cancelled'].includes(order.status)) {
+        throw new Error(`Order is already ${order.status} and cannot transition to "${status}".`);
+      }
 
-    if (status === 'delivered') {
-      const payId = Date.now() + Math.floor(Math.random() * 500);
-      await setDoc(doc(firestoreDb, 'payment_history', String(payId)), {
-        id: payId,
+      const nowIso = new Date().toISOString();
+      const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
+      const { actor_role, note, ...fieldExtras } = extra || {};
+      const updated: OrderDoc = {
+        ...order,
+        status,
+        ...(status === 'delivered'
+          ? { payment_status: 'paid' as const, cod_collected: true, cod_collected_at: fieldExtras.cod_collected_at || nowIso }
+          : {}),
+        ...fieldExtras,
+        status_history: [
+          ...existingHistory,
+          { status, at: nowIso, actor_role: actor_role || 'admin', note: note || `Order marked ${status}` }
+        ],
+        updated_at: nowIso
+      };
+      tx.set(ref, updated, { merge: true });
+
+      if (status === 'delivered') {
+        const payId = nextUniqueNumericId();
+        tx.set(doc(firestoreDb, 'payment_history', String(payId)), {
+          id: payId,
+          order_id: id,
+          order_number: updated.order_number,
+          store_id: null,
+          customer_id: updated.customer_id,
+          amount: updated.total_amount,
+          payment_mode: updated.payment_mode || 'COD',
+          payment_status: 'paid',
+          event: 'payment_collected',
+          created_at: nowIso
+        });
+      }
+
+      const labelMap: Record<string, string> = {
+        confirmed: 'accepted & confirmed',
+        packed: 'packed & ready for dispatch',
+        dispatched: 'out for delivery',
+        delivered: 'delivered',
+        cancelled: 'cancelled'
+      };
+
+      const notifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(notifId)), {
+        id: notifId,
+        user_id: updated.customer_id,
+        title: `Order Update: ${(labelMap[status] || status).toUpperCase()}`,
+        message: `Your S Kirana order #${updated.order_number} is now ${labelMap[status] || status}.`,
+        type: 'order',
+        is_read: false,
         order_id: id,
-        order_number: updated.order_number,
-        store_id: null,
-        customer_id: updated.customer_id,
-        amount: updated.total_amount,
-        payment_mode: updated.payment_mode || 'COD',
-        payment_status: 'paid',
-        event: 'payment_collected',
         created_at: nowIso
       });
-    }
 
-    const labelMap: Record<string, string> = {
-      confirmed: 'accepted & confirmed',
-      packed: 'packed & ready for dispatch',
-      dispatched: 'out for delivery',
-      delivered: 'delivered',
-      cancelled: 'cancelled'
-    };
-
-    await notificationsRepo.create({
-      user_id: updated.customer_id,
-      title: `Order Update: ${(labelMap[status] || status).toUpperCase()}`,
-      message: `Your S Kirana order #${updated.order_number} is now ${labelMap[status] || status}.`,
-      type: 'order',
-      order_id: id
+      return updated;
     });
-
-    return updated;
   },
 
   async assignRider(id: number, rider: { id: number; name: string; phone: string }): Promise<OrderDoc | null> {
     const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const order = snap.data() as OrderDoc;
-    if (['delivered', 'cancelled'].includes(order.status)) {
-      throw new Error(`Cannot assign a delivery boy to a ${order.status} order.`);
-    }
-    const nowIso = new Date().toISOString();
-    const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
-    const updated: OrderDoc = {
-      ...order,
-      rider_id: rider.id,
-      rider_name: rider.name,
-      rider_phone: rider.phone,
-      status_history: [
-        ...existingHistory,
-        { status: order.status, at: nowIso, actor_role: 'admin', note: `Assigned to delivery boy ${rider.name}` }
-      ],
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
+    return await runTransaction(firestoreDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const order = snap.data() as OrderDoc;
+      if (['delivered', 'cancelled'].includes(order.status)) {
+        throw new Error(`Cannot assign a delivery boy to a ${order.status} order.`);
+      }
+      const nowIso = new Date().toISOString();
+      const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
+      const updated: OrderDoc = {
+        ...order,
+        rider_id: rider.id,
+        rider_name: rider.name,
+        rider_phone: rider.phone,
+        status_history: [
+          ...existingHistory,
+          { status: order.status, at: nowIso, actor_role: 'admin', note: `Assigned to delivery boy ${rider.name}` }
+        ],
+        updated_at: nowIso
+      };
+      tx.set(ref, updated, { merge: true });
 
-    await notificationsRepo.create({
-      user_id: rider.id,
-      title: 'New Delivery Assigned! 🛵',
-      message: `Order #${updated.order_number} (₹${updated.total_amount} COD) for ${updated.customer_name} has been assigned to you.`,
-      type: 'delivery',
-      order_id: id
+      const riderNotifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(riderNotifId)), {
+        id: riderNotifId,
+        user_id: rider.id,
+        title: 'New Delivery Assigned! 🛵',
+        message: `Order #${updated.order_number} (₹${updated.total_amount} COD) for ${updated.customer_name} has been assigned to you.`,
+        type: 'delivery',
+        is_read: false,
+        order_id: id,
+        created_at: nowIso
+      });
+
+      const custNotifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(custNotifId)), {
+        id: custNotifId,
+        user_id: updated.customer_id,
+        title: 'Delivery Partner Assigned 🛵',
+        message: `${rider.name} (${rider.phone}) will deliver your S Kirana order #${updated.order_number}.`,
+        type: 'order',
+        is_read: false,
+        order_id: id,
+        created_at: nowIso
+      });
+
+      return updated;
     });
-
-    await notificationsRepo.create({
-      user_id: updated.customer_id,
-      title: 'Delivery Partner Assigned 🛵',
-      message: `${rider.name} (${rider.phone}) will deliver your S Kirana order #${updated.order_number}.`,
-      type: 'order',
-      order_id: id
-    });
-
-    return updated;
   },
 
   async updateDeliveryFee(id: number, newFee: number): Promise<OrderDoc | null> {
     const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) return null;
-    const order = snap.data() as OrderDoc;
-    if (['delivered', 'cancelled'].includes(order.status)) {
-      throw new Error(`Cannot adjust delivery fee for a ${order.status} order.`);
-    }
-    const cleanFee = Math.max(0, Math.round(Number(newFee) * 100) / 100);
-    const totalAmount = Math.round(
-      (Number(order.subtotal || 0) + cleanFee + Number(order.handling_fee || 0) + Number(order.tip_amount || 0)) * 100
-    ) / 100;
-    const nowIso = new Date().toISOString();
-    const updated: OrderDoc = {
-      ...order,
-      delivery_fee: cleanFee,
-      delivery_fee_rule: 'Admin Custom Override',
-      total_amount: totalAmount,
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
+    return await runTransaction(firestoreDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) return null;
+      const order = snap.data() as OrderDoc;
+      if (['delivered', 'cancelled'].includes(order.status)) {
+        throw new Error(`Cannot adjust delivery fee for a ${order.status} order.`);
+      }
+      const cleanFee = Math.max(0, Math.round(Number(newFee) * 100) / 100);
+      const totalAmount = Math.round(
+        (Number(order.subtotal || 0) + cleanFee + Number(order.handling_fee || 0) + Number(order.tip_amount || 0)) * 100
+      ) / 100;
+      const nowIso = new Date().toISOString();
+      const updated: OrderDoc = {
+        ...order,
+        delivery_fee: cleanFee,
+        delivery_fee_rule: 'Admin Custom Override',
+        total_amount: totalAmount,
+        updated_at: nowIso
+      };
+      tx.set(ref, updated, { merge: true });
 
-    await notificationsRepo.create({
-      user_id: updated.customer_id,
-      title: 'Order Delivery Fee Updated',
-      message: `Delivery fee for order #${updated.order_number} was updated to ₹${cleanFee}. New payable total: ₹${totalAmount}.`,
-      type: 'order',
-      order_id: id
+      const notifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(notifId)), {
+        id: notifId,
+        user_id: updated.customer_id,
+        title: 'Order Delivery Fee Updated',
+        message: `Delivery fee for order #${updated.order_number} was updated to ₹${cleanFee}. New payable total: ₹${totalAmount}.`,
+        type: 'order',
+        is_read: false,
+        order_id: id,
+        created_at: nowIso
+      });
+
+      return updated;
     });
-
-    return updated;
   },
 
   async dispatchWithOtp(id: number, otp: string): Promise<OrderDoc> {
     const ref = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(ref);
-    if (!snap.exists()) throw new Error('Order not found.');
-    const order = snap.data() as OrderDoc;
-    if (['delivered', 'cancelled'].includes(order.status)) {
-      throw new Error(`Order is already ${order.status}.`);
-    }
-    if (!order.rider_id) {
-      throw new Error('Please assign a delivery boy before dispatching this order.');
-    }
+    return await runTransaction(firestoreDb, async (tx) => {
+      const snap = await tx.get(ref);
+      if (!snap.exists()) throw new Error('Order not found.');
+      const order = snap.data() as OrderDoc;
+      if (['delivered', 'cancelled'].includes(order.status)) {
+        throw new Error(`Order is already ${order.status}.`);
+      }
+      if (!order.rider_id) {
+        throw new Error('Please assign a delivery boy before dispatching this order.');
+      }
 
-    const nowIso = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
-    const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+      const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
 
-    const updated: OrderDoc = {
-      ...order,
-      status: 'dispatched',
-      delivery_otp: otp,
-      otp_expires_at: expiresAt,
-      otp_attempts: 0,
-      status_history: [
-        ...existingHistory,
-        { status: 'dispatched', at: nowIso, actor_role: 'admin', note: `Dispatched with delivery boy ${order.rider_name || ''}` }
-      ],
-      updated_at: nowIso
-    };
-    await setDoc(ref, updated, { merge: true });
+      const updated: OrderDoc = {
+        ...order,
+        status: 'dispatched',
+        delivery_otp: otp,
+        otp_expires_at: expiresAt,
+        otp_attempts: 0,
+        status_history: [
+          ...existingHistory,
+          { status: 'dispatched', at: nowIso, actor_role: 'admin', note: `Dispatched with delivery boy ${order.rider_name || ''}` }
+        ],
+        updated_at: nowIso
+      };
+      tx.set(ref, updated, { merge: true });
 
-    await notificationsRepo.create({
-      user_id: updated.customer_id,
-      title: 'Order Out for Delivery! 🛵',
-      message: `Order #${updated.order_number} is out for delivery with ${updated.rider_name || 'our delivery partner'}. Share Delivery OTP ${otp} upon receiving your groceries & paying ₹${updated.total_amount} COD.`,
-      type: 'order',
-      order_id: id
-    });
-
-    if (updated.rider_id) {
-      await notificationsRepo.create({
-        user_id: updated.rider_id,
-        title: 'Order Dispatched — Ready for Drop-off',
-        message: `Order #${updated.order_number} is dispatched. Collect ₹${updated.total_amount} COD and verify customer's 4-digit OTP.`,
-        type: 'delivery',
-        order_id: id
+      const custNotifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(custNotifId)), {
+        id: custNotifId,
+        user_id: updated.customer_id,
+        title: 'Order Out for Delivery! 🛵',
+        message: `Order #${updated.order_number} is out for delivery with ${updated.rider_name || 'our delivery partner'}. Share Delivery OTP ${otp} upon receiving your groceries & paying ₹${updated.total_amount} COD.`,
+        type: 'order',
+        is_read: false,
+        order_id: id,
+        created_at: nowIso
       });
-    }
 
-    return updated;
+      if (updated.rider_id) {
+        const riderNotifId = nextUniqueNumericId();
+        tx.set(doc(firestoreDb, 'notifications', String(riderNotifId)), {
+          id: riderNotifId,
+          user_id: updated.rider_id,
+          title: 'Order Dispatched — Ready for Drop-off',
+          message: `Order #${updated.order_number} is dispatched. Collect ₹${updated.total_amount} COD and verify customer's 4-digit OTP.`,
+          type: 'delivery',
+          is_read: false,
+          order_id: id,
+          created_at: nowIso
+        });
+      }
+
+      return updated;
+    });
   },
 
   async verifyOtpAndDeliverTransactional(
@@ -1687,7 +1790,7 @@ export const ordersRepo = {
       };
       tx.set(orderRef, deliveredOrder, { merge: true });
 
-      const payId = Date.now() + Math.floor(Math.random() * 500);
+      const payId = nextUniqueNumericId();
       tx.set(doc(firestoreDb, 'payment_history', String(payId)), {
         id: payId,
         order_id: id,
@@ -1701,7 +1804,7 @@ export const ordersRepo = {
         created_at: nowIso
       });
 
-      const custNotifId = Date.now() + 11;
+      const custNotifId = nextUniqueNumericId();
       tx.set(doc(firestoreDb, 'notifications', String(custNotifId)), {
         id: custNotifId,
         user_id: deliveredOrder.customer_id,
@@ -1714,7 +1817,7 @@ export const ordersRepo = {
       });
 
       for (const adm of adminUsers) {
-        const aNotifId = Date.now() + 30 + adm.id;
+        const aNotifId = nextUniqueNumericId();
         tx.set(doc(firestoreDb, 'notifications', String(aNotifId)), {
           id: aNotifId,
           user_id: adm.id,
@@ -1732,54 +1835,65 @@ export const ordersRepo = {
   },
 
   async reportDeliveryFailure(id: number, riderId: number, reason: string): Promise<OrderDoc> {
-    const orderRef = doc(firestoreDb, 'orders', String(id));
-    const snap = await getDoc(orderRef);
-    if (!snap.exists()) throw new Error('Order not found.');
-    const order = snap.data() as OrderDoc;
-    if (order.rider_id !== riderId) {
-      throw new Error('Forbidden: This order is not assigned to you.');
-    }
-    if (['delivered', 'cancelled'].includes(order.status)) {
-      throw new Error(`Cannot report delivery failure for a ${order.status} order.`);
-    }
     const cleanReason = String(reason || '').trim();
     if (!cleanReason) {
       throw new Error('Please specify a failure reason.');
     }
-
-    const nowIso = new Date().toISOString();
-    const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
-    const updated: OrderDoc = {
-      ...order,
-      failure_reason: cleanReason,
-      status_history: [
-        ...existingHistory,
-        { status: order.status, at: nowIso, actor_role: 'rider', note: `Delivery attempt failed: ${cleanReason}` }
-      ],
-      updated_at: nowIso
-    };
-    await setDoc(orderRef, updated, { merge: true });
-
+    const orderRef = doc(firestoreDb, 'orders', String(id));
     const admins = await usersRepo.listAdmins();
-    for (const adm of admins) {
-      await notificationsRepo.create({
-        user_id: adm.id,
-        title: 'Delivery Attempt Failed ⚠️',
-        message: `${order.rider_name || 'Delivery Boy'} reported failed attempt for #${order.order_number}: ${cleanReason}`,
-        type: 'delivery',
-        order_id: id
+
+    return await runTransaction(firestoreDb, async (tx) => {
+      const snap = await tx.get(orderRef);
+      if (!snap.exists()) throw new Error('Order not found.');
+      const order = snap.data() as OrderDoc;
+      if (order.rider_id !== riderId) {
+        throw new Error('Forbidden: This order is not assigned to you.');
+      }
+      if (['delivered', 'cancelled'].includes(order.status)) {
+        throw new Error(`Cannot report delivery failure for a ${order.status} order.`);
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingHistory = Array.isArray(order.status_history) ? order.status_history : [];
+      const updated: OrderDoc = {
+        ...order,
+        failure_reason: cleanReason,
+        status_history: [
+          ...existingHistory,
+          { status: order.status, at: nowIso, actor_role: 'rider', note: `Delivery attempt failed: ${cleanReason}` }
+        ],
+        updated_at: nowIso
+      };
+      tx.set(orderRef, updated, { merge: true });
+
+      for (const adm of admins) {
+        const admNotifId = nextUniqueNumericId();
+        tx.set(doc(firestoreDb, 'notifications', String(admNotifId)), {
+          id: admNotifId,
+          user_id: adm.id,
+          title: 'Delivery Attempt Failed ⚠️',
+          message: `${order.rider_name || 'Delivery Boy'} reported failed attempt for #${order.order_number}: ${cleanReason}`,
+          type: 'delivery',
+          is_read: false,
+          order_id: id,
+          created_at: nowIso
+        });
+      }
+
+      const custNotifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(custNotifId)), {
+        id: custNotifId,
+        user_id: order.customer_id,
+        title: 'Delivery Attempt Notice ⚠️',
+        message: `We could not deliver your S Kirana order #${order.order_number} (${cleanReason}). Our team will reach out shortly.`,
+        type: 'order',
+        is_read: false,
+        order_id: id,
+        created_at: nowIso
       });
-    }
 
-    await notificationsRepo.create({
-      user_id: order.customer_id,
-      title: 'Delivery Attempt Notice ⚠️',
-      message: `We could not deliver your S Kirana order #${order.order_number} (${cleanReason}). Our team will reach out shortly.`,
-      type: 'order',
-      order_id: id
+      return updated;
     });
-
-    return updated;
   }
 };
 
@@ -1941,7 +2055,7 @@ export const settingsRepo = {
     const defaults: PlatformSettingsDoc = {
       platform_name: 'S Kirana',
       support_phone: '9699925206',
-      support_email: 'support@skirana.in',
+      support_email: 'contactfindmyproduct@gmail.com',
       city: 'Local Delivery Zone',
       require_store_approval: false,
       store_visibility_rule: 'approved_active_valid_location',
@@ -1962,11 +2076,18 @@ export const settingsRepo = {
     }
 
     const existing = snap.data() as Partial<PlatformSettingsDoc>;
+    const existingEmail = String(existing.support_email || '').trim();
+    const isOutdatedEmail =
+      !existingEmail ||
+      /fmpsupermart/i.test(existingEmail) ||
+      existingEmail.toLowerCase() === 'support@skirana.in';
+    const existingName = String(existing.platform_name || '').trim();
+    const isOutdatedName = !existingName || /fmp|supermart/i.test(existingName);
     return {
       ...defaults,
       ...existing,
-      platform_name: existing.platform_name && !existing.platform_name.includes('FMP') ? existing.platform_name : 'S Kirana',
-      support_email: existing.support_email && !existing.support_email.includes('fmpsupermart') ? existing.support_email : 'support@skirana.in',
+      platform_name: isOutdatedName ? 'S Kirana' : existingName,
+      support_email: isOutdatedEmail ? 'contactfindmyproduct@gmail.com' : existingEmail,
       require_store_approval: false,
       store_visibility_rule:
         existing.store_visibility_rule === 'approved_active_open_only'
@@ -2088,7 +2209,7 @@ export const notificationsRepo = {
   },
 
   async create(data: Omit<NotificationDoc, 'id' | 'is_read' | 'created_at'>): Promise<NotificationDoc> {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
+    const id = nextUniqueNumericId();
     const notif: NotificationDoc = {
       ...data,
       id,
@@ -2163,7 +2284,7 @@ export const favoritesRepo = {
       await deleteDoc(existing.ref);
       return false; // Removed
     } else {
-      const id = Date.now() + Math.floor(Math.random() * 500);
+      const id = nextUniqueNumericId();
       await setDoc(doc(firestoreDb, 'favorites', String(id)), {
         id,
         customer_id: customerId,
@@ -2205,7 +2326,7 @@ export const reviewsRepo = {
   },
 
   async create(data: Omit<ReviewDoc, 'id' | 'created_at'>): Promise<ReviewDoc> {
-    const id = Date.now() + Math.floor(Math.random() * 500);
+    const id = nextUniqueNumericId();
     const review: ReviewDoc = {
       ...data,
       id,
@@ -2332,8 +2453,8 @@ export const purchaseOrdersRepo = {
     const supplier = await suppliersRepo.findById(supplierId);
     if (!supplier) throw new Error('Supplier not found.');
 
-    const poNumber = `PO-KL-${Date.now().toString().slice(-6)}`;
-    const poId = Date.now() + Math.floor(Math.random() * 500);
+    const poNumber = `PO-KL-${Date.now().toString().slice(-6)}-${crypto.randomInt(10, 99)}`;
+    const poId = nextUniqueNumericId();
     const nowIso = new Date().toISOString();
 
     let totalAmount = 0;
@@ -2345,16 +2466,14 @@ export const purchaseOrdersRepo = {
       supplier_id: supplierId,
       supplier_name: supplier.name,
       status: 'pending',
-      total_amount: totalAmount,
+      total_amount: Math.round(totalAmount * 100) / 100,
       notes: notes || null,
       created_at: nowIso
     };
     await setDoc(doc(firestoreDb, 'purchase_orders', String(poId)), po);
 
-    let counter = 0;
     for (const it of items) {
-      counter++;
-      const itemId = Date.now() + counter + Math.floor(Math.random() * 100);
+      const itemId = nextUniqueNumericId();
       const itemDoc: PurchaseOrderItemDoc = {
         id: itemId,
         purchase_order_id: poId,
@@ -2362,7 +2481,7 @@ export const purchaseOrdersRepo = {
         product_name: it.product_name,
         quantity: it.quantity,
         cost_price: it.cost_price,
-        total: Number(it.cost_price) * Number(it.quantity)
+        total: Math.round(Number(it.cost_price) * Number(it.quantity) * 100) / 100
       };
       await setDoc(doc(firestoreDb, 'purchase_order_items', String(itemId)), itemDoc);
     }
@@ -2372,23 +2491,45 @@ export const purchaseOrdersRepo = {
 
   async receive(id: number): Promise<PurchaseOrderDoc> {
     const poRef = doc(firestoreDb, 'purchase_orders', String(id));
-    const poSnap = await getDoc(poRef);
-    if (!poSnap.exists()) throw new Error('Purchase order not found.');
-    const po = poSnap.data() as PurchaseOrderDoc;
-    if (po.status === 'received') throw new Error('Purchase order has already been received.');
+    const itemsSnap = await getDocs(
+      query(collection(firestoreDb, 'purchase_order_items'), where('purchase_order_id', '==', id))
+    );
+    const items = itemsSnap.docs.map(d => withDocId<PurchaseOrderItemDoc>(d));
 
-    const itemsSnap = await getDocs(collection(firestoreDb, 'purchase_order_items'));
-    const items = itemsSnap.docs
-      .map(d => d.data() as PurchaseOrderItemDoc)
-      .filter(i => i.purchase_order_id === id);
+    return await runTransaction(firestoreDb, async (tx) => {
+      const poSnap = await tx.get(poRef);
+      if (!poSnap.exists()) throw new Error('Purchase order not found.');
+      const po = withDocId<PurchaseOrderDoc>(poSnap);
+      if (po.status === 'received') throw new Error('Purchase order has already been received.');
 
-    for (const it of items) {
-      const prod = await productsRepo.findById(it.product_id);
-      if (prod) {
-        const newStock = prod.stock + it.quantity;
-        await productsRepo.update(prod.id, { stock: newStock });
-        const logId = Date.now() + Math.floor(Math.random() * 1000);
-        await setDoc(doc(firestoreDb, 'inventory', String(logId)), {
+      // Read all referenced products BEFORE any writes
+      const uniqueProdIds = Array.from(new Set(items.map(it => Number(it.product_id)).filter(pid => pid > 0)));
+      const prodSnapshots = await Promise.all(
+        uniqueProdIds.map(async pid => {
+          const prodRef = doc(firestoreDb, 'products', String(pid));
+          const prodSnap = await tx.get(prodRef);
+          return { pid, prodRef, prodSnap };
+        })
+      );
+      const prodStateMap = new Map<number, { prodRef: ReturnType<typeof doc>; stock: number }>();
+      for (const { pid, prodRef, prodSnap } of prodSnapshots) {
+        if (prodSnap.exists()) {
+          const pData = prodSnap.data() as ProductDoc;
+          prodStateMap.set(pid, { prodRef, stock: Number(pData.stock || 0) });
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+
+      for (const it of items) {
+        const entry = prodStateMap.get(Number(it.product_id));
+        if (!entry) continue;
+        const newStock = Math.round((entry.stock + Number(it.quantity || 0)) * 100) / 100;
+        entry.stock = newStock;
+        tx.update(entry.prodRef, { stock: newStock, updated_at: nowIso });
+
+        const logId = nextUniqueNumericId();
+        tx.set(doc(firestoreDb, 'inventory', String(logId)), {
           id: logId,
           product_id: it.product_id,
           change_type: 'purchase_receive',
@@ -2396,18 +2537,18 @@ export const purchaseOrdersRepo = {
           stock_after: newStock,
           reference_id: po.po_number,
           notes: `Received via PO ${po.po_number}`,
-          created_at: new Date().toISOString()
+          created_at: nowIso
         });
       }
-    }
 
-    const updated: PurchaseOrderDoc = {
-      ...po,
-      status: 'received',
-      received_at: new Date().toISOString()
-    };
-    await setDoc(poRef, updated, { merge: true });
-    return updated;
+      const updated: PurchaseOrderDoc = {
+        ...po,
+        status: 'received',
+        received_at: nowIso
+      };
+      tx.set(poRef, updated, { merge: true });
+      return updated;
+    });
   }
 };
 
@@ -2451,61 +2592,96 @@ export const codReconciliationsRepo = {
         rider_name: r.name,
         rider_phone: r.phone,
         unreconciled_order_count: riderSummaryMap[r.id]?.count || 0,
-        total_cash_pending: riderSummaryMap[r.id]?.total || 0
+        total_cash_pending: Math.round((riderSummaryMap[r.id]?.total || 0) * 100) / 100
       }))
       .filter(r => r.total_cash_pending > 0)
       .sort((a, b) => b.total_cash_pending - a.total_cash_pending);
   },
 
   async reconcileRider(riderId: number, adminId: number, notes?: string): Promise<CodReconciliationDoc> {
-    const rider = await usersRepo.findById(riderId);
-    if (!rider) throw new Error('Delivery rider not found.');
-
-    const orders = await ordersRepo.list();
-    const pendingOrders = orders.filter(
-      o => o.rider_id === riderId && o.cod_collected === true && (o.cod_reconciled === false || !o.cod_reconciled)
+    const riderRef = doc(firestoreDb, 'users', String(riderId));
+    const candidateOrdersSnap = await getDocs(
+      query(collection(firestoreDb, 'orders'), where('rider_id', '==', riderId))
     );
+    const candidateOrders = candidateOrdersSnap.docs
+      .map(d => withDocId<OrderDoc>(d))
+      .filter(o => o.status === 'delivered' && o.cod_collected === true && !o.cod_reconciled);
 
-    if (pendingOrders.length === 0) {
+    if (candidateOrders.length === 0) {
       throw new Error('No pending COD cash to reconcile for this delivery rider.');
     }
 
-    const recNumber = `REC-KL-${Date.now().toString().slice(-6)}`;
-    const recId = Date.now() + Math.floor(Math.random() * 500);
-    const totalAmount = pendingOrders.reduce((sum, o) => sum + Number(o.total_amount), 0);
-    const orderIds = pendingOrders.map(o => o.id);
-    const nowIso = new Date().toISOString();
+    return await runTransaction(firestoreDb, async (tx) => {
+      const [riderSnap, orderSnapshots] = await Promise.all([
+        tx.get(riderRef),
+        Promise.all(
+          candidateOrders.map(async o => {
+            const oRef = doc(firestoreDb, 'orders', String(o.id));
+            const oSnap = await tx.get(oRef);
+            return { oRef, oSnap };
+          })
+        )
+      ]);
 
-    for (const o of pendingOrders) {
-      await updateDoc(doc(firestoreDb, 'orders', String(o.id)), {
-        cod_reconciled: true,
-        cod_reconciled_at: nowIso,
-        updated_at: nowIso
+      if (!riderSnap.exists()) throw new Error('Delivery rider not found.');
+      const rider = withDocId<UserDoc>(riderSnap);
+
+      const pendingFresh: Array<{ oRef: ReturnType<typeof doc>; order: OrderDoc }> = [];
+      for (const { oRef, oSnap } of orderSnapshots) {
+        if (!oSnap.exists()) continue;
+        const fresh = withDocId<OrderDoc>(oSnap);
+        if (fresh.rider_id === riderId && fresh.status === 'delivered' && fresh.cod_collected === true && !fresh.cod_reconciled) {
+          pendingFresh.push({ oRef, order: fresh });
+        }
+      }
+
+      if (pendingFresh.length === 0) {
+        throw new Error('No pending COD cash to reconcile for this delivery rider.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const recNumber = `REC-KL-${Date.now().toString().slice(-6)}-${crypto.randomInt(10, 99)}`;
+      const recId = nextUniqueNumericId();
+      const totalAmount = Math.round(
+        pendingFresh.reduce((sum, item) => sum + Number(item.order.total_amount || 0), 0) * 100
+      ) / 100;
+      const orderIds = pendingFresh.map(item => item.order.id);
+
+      for (const { oRef } of pendingFresh) {
+        tx.update(oRef, {
+          cod_reconciled: true,
+          cod_reconciled_at: nowIso,
+          updated_at: nowIso
+        });
+      }
+
+      const rec: CodReconciliationDoc = {
+        id: recId,
+        reconciliation_number: recNumber,
+        rider_id: riderId,
+        rider_name: rider.name,
+        total_amount: totalAmount,
+        order_count: orderIds.length,
+        order_ids: JSON.stringify(orderIds),
+        reconciled_by: adminId,
+        notes: notes || null,
+        created_at: nowIso
+      };
+      tx.set(doc(firestoreDb, 'cod_reconciliations', String(recId)), rec);
+
+      const notifId = nextUniqueNumericId();
+      tx.set(doc(firestoreDb, 'notifications', String(notifId)), {
+        id: notifId,
+        user_id: riderId,
+        title: 'COD Cash Handed Over & Reconciled ✅',
+        message: `Admin reconciled ₹${totalAmount} collected across ${orderIds.length} orders (Ref: #${recNumber}).`,
+        type: 'reconciliation',
+        is_read: false,
+        created_at: nowIso
       });
-    }
 
-    const rec: CodReconciliationDoc = {
-      id: recId,
-      reconciliation_number: recNumber,
-      rider_id: riderId,
-      rider_name: rider.name,
-      total_amount: totalAmount,
-      order_count: orderIds.length,
-      order_ids: JSON.stringify(orderIds),
-      reconciled_by: adminId,
-      notes: notes || null,
-      created_at: nowIso
-    };
-    await setDoc(doc(firestoreDb, 'cod_reconciliations', String(recId)), rec);
-
-    await notificationsRepo.create({
-      user_id: riderId,
-      title: 'COD Cash Handed Over & Reconciled ✅',
-      message: `Admin reconciled ₹${totalAmount} collected across ${orderIds.length} orders (Ref: #${recNumber}).`,
-      type: 'reconciliation'
+      return rec;
     });
-
-    return rec;
   }
 };
 
@@ -2522,7 +2698,7 @@ export const auditLogsRepo = {
     details: string;
     ip_address?: string;
   }): Promise<void> {
-    const id = Date.now() + Math.floor(Math.random() * 1000);
+    const id = nextUniqueNumericId();
     await setDoc(doc(firestoreDb, 'audit_logs', String(id)), {
       id,
       ...data,
@@ -2541,7 +2717,7 @@ export const auditLogsRepo = {
 
 export const passwordResetsRepo = {
   async create(phone: string, name: string, role: string, notes?: string): Promise<any> {
-    const id = Date.now() + Math.floor(Math.random() * 500);
+    const id = nextUniqueNumericId();
     const req = {
       id,
       phone,
