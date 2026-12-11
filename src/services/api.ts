@@ -344,6 +344,7 @@ export const api = {
     delivery_type?: 'immediate' | 'scheduled';
     scheduled_date?: string;
     time_slot?: string;
+    delivery_slot_id?: number | null;
     tip_amount?: number;
     customer_lat: number;
     customer_lng: number;
@@ -360,7 +361,7 @@ export const api = {
   // Admin Order Workflow
   updateOrderStatus: (
     orderId: number,
-    status: 'confirmed' | 'packed' | 'dispatched' | 'delivered' | 'cancelled',
+    status: 'confirmed' | 'packed' | 'dispatched' | 'cancelled',
     rejection_reason?: string
   ): Promise<Order> =>
     fetchWithAuth(`/api/orders/${orderId}/status`, {

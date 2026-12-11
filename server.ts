@@ -28,7 +28,9 @@ import {
   calculateTieredDeliveryFee,
   DeliverySlab,
   UserDoc,
+  ProductDoc,
   OrderDoc,
+  DeliverySlotDoc,
   storeImagesRepo,
   sanitizeProductForCustomer
 } from './src/server/firestoreDb.ts';
@@ -70,17 +72,71 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
-  .map(o => o.trim())
+  .map(o => o.trim().replace(/\/+$/, ''))
   .filter(Boolean);
 
+function isValidHostnameHeader(rawHost: string): boolean {
+  if (!rawHost || rawHost.length > 253) return false;
+  if (/[\s/@\\<>'"]/.test(rawHost)) return false;
+  return /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) && !rawHost.startsWith('.') && !rawHost.startsWith('-');
+}
+
+function getConfiguredBaseOrigins(): string[] {
+  const configured: string[] = [];
+  if (process.env.APP_URL) {
+    try {
+      configured.push(new URL(process.env.APP_URL.trim()).origin);
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  if (process.env.VERCEL_URL && isValidHostnameHeader(process.env.VERCEL_URL.trim())) {
+    configured.push(`https://${process.env.VERCEL_URL.trim()}`);
+  }
+  return configured;
+}
+
 function getRequestExpectedOrigins(req: Request): string[] {
-  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-  if (!rawHost) return [];
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
-  const origins = [`${proto}://${rawHost}`];
-  if (proto !== 'https') origins.push(`https://${rawHost}`);
-  if (proto !== 'http') origins.push(`http://${rawHost}`);
-  return origins;
+  const origins = new Set<string>(getConfiguredBaseOrigins());
+  const directHost = String(req.headers.host || '').split(',')[0].trim();
+  const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  const trustedProxyHost =
+    Boolean(process.env.VERCEL) &&
+    isValidHostnameHeader(forwardedHost) &&
+    (forwardedHost === directHost || forwardedHost.endsWith('.vercel.app'));
+
+  const resolvedHost = trustedProxyHost
+    ? forwardedHost
+    : isValidHostnameHeader(directHost)
+    ? directHost
+    : '';
+
+  if (!resolvedHost) return Array.from(origins);
+
+  const hostnameOnly = resolvedHost.split(':')[0].toLowerCase();
+  const isLocalHost = hostnameOnly === 'localhost' || hostnameOnly === '127.0.0.1';
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+
+  if (IS_PRODUCTION && !isLocalHost) {
+    origins.add(`https://${resolvedHost}`);
+  } else {
+    origins.add(`${proto}://${resolvedHost}`);
+    origins.add(`https://${resolvedHost}`);
+    origins.add(`http://${resolvedHost}`);
+  }
+  return Array.from(origins);
+}
+
+function parsePositiveIntId(val: unknown): number | null {
+  if (typeof val === 'number') {
+    return Number.isSafeInteger(val) && val > 0 ? val : null;
+  }
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isSafeInteger(num) && num > 0 ? num : null;
 }
 
 function isHttpsRequest(req: Request): boolean {
@@ -180,11 +236,14 @@ app.use((req: Request, res: Response, next: NextFunction) => {
     return next();
   }
   const expectedOrigins = allowedOrigins.length > 0 ? allowedOrigins : getRequestExpectedOrigins(req);
-  if (IS_PRODUCTION && !expectedOrigins.includes(origin)) {
-    return res.status(403).json({ error: 'Origin not allowed by CORS' });
+  if (!expectedOrigins.includes(origin)) {
+    if (IS_PRODUCTION) {
+      return res.status(403).json({ error: 'Origin not allowed by CORS' });
+    }
+    return next();
   }
   return cors({
-    origin: true,
+    origin: expectedOrigins,
     credentials: true
   })(req, res, next);
 });
@@ -225,9 +284,9 @@ const publicDirPath =
   ].find(p => fs.existsSync(p)) || path.resolve(__dirname, 'public');
 const distDirPath =
   [
-    __dirname,
     path.resolve(__dirname, 'dist'),
-    path.resolve(process.cwd(), 'dist')
+    path.resolve(process.cwd(), 'dist'),
+    __dirname
   ].find(p => fs.existsSync(path.resolve(p, 'index.html'))) || path.resolve(process.cwd(), 'dist');
 
 app.get(['/manifest.json', '/manifest.webmanifest'], (req, res) => {
@@ -260,9 +319,14 @@ function escapeXml(str: string): string {
 function getBaseSiteUrl(req: Request): string {
   const configured = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
   if (configured) return configured;
-  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
-  const host = String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost:3000').split(',')[0].trim();
-  return `${proto}://${host}`.replace(/\/+$/, '');
+  if (process.env.VERCEL_URL && isValidHostnameHeader(process.env.VERCEL_URL.trim())) {
+    return `https://${process.env.VERCEL_URL.trim()}`;
+  }
+  const directHost = String(req.headers.host || '').split(',')[0].trim();
+  const safeHost = isValidHostnameHeader(directHost) ? directHost : 'localhost:3000';
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+  const proto = rawProto === 'http' && !IS_PRODUCTION ? 'http' : 'https';
+  return `${proto}://${safeHost}`.replace(/\/+$/, '');
 }
 
 app.get('/robots.txt', (req: Request, res: Response) => {
@@ -316,13 +380,22 @@ app.get('/sitemap.xml', async (req: Request, res: Response) => {
 
 app.use(express.static(publicDirPath));
 
-// Initialize Firestore collections & default seeds
+// Initialize Firestore collections & default seeds (concurrency-safe on cold starts)
 let dbInitialized = false;
+let dbInitPromise: Promise<void> | null = null;
 async function ensureDb() {
-  if (!dbInitialized) {
-    await seedFirestoreIfEmpty();
-    dbInitialized = true;
+  if (dbInitialized) return;
+  if (!dbInitPromise) {
+    dbInitPromise = seedFirestoreIfEmpty()
+      .then(() => {
+        dbInitialized = true;
+      })
+      .catch(err => {
+        dbInitPromise = null;
+        throw err;
+      });
   }
+  await dbInitPromise;
 }
 
 // Ensure DB is ready on request
@@ -673,7 +746,7 @@ app.post('/api/auth/forgot-password-request', forgotPasswordLimiter, async (req:
       return res.status(400).json({ error: 'Registered mobile number is required.' });
     }
 
-    const cleanPhone = phone.trim().replace(/\D/g, '');
+    const cleanPhone = normalizePhone(phone);
     if (cleanPhone.length < 10) {
       return res.status(400).json({ error: 'Please enter a valid 10-digit registered mobile number.' });
     }
@@ -724,12 +797,24 @@ app.post('/api/admin/reset-user-password', requireAuth, requireRole(['admin']), 
     if (!phone || !new_password) {
       return res.status(400).json({ error: 'Phone number and new password are required.' });
     }
-    if (new_password.length < 6) {
+    const cleanNewPassword = typeof new_password === 'string' ? new_password.trim() : '';
+    if (cleanNewPassword.length < 6) {
       return res.status(400).json({ error: 'Password must be at least 6 characters long.' });
     }
 
-    const cleanPhone = phone.trim().replace(/\D/g, '');
-    const newHash = await bcrypt.hash(new_password, 10);
+    const cleanPhone = normalizePhone(phone);
+    if (cleanPhone.length < 10) {
+      return res.status(400).json({ error: 'Please provide a valid 10-digit mobile number.' });
+    }
+    const parsedReqId =
+      request_id !== undefined && request_id !== null && request_id !== ''
+        ? parsePositiveIntId(request_id)
+        : undefined;
+    if (request_id !== undefined && request_id !== null && request_id !== '' && !parsedReqId) {
+      return res.status(400).json({ error: 'Invalid password reset request ID.' });
+    }
+
+    const newHash = await bcrypt.hash(cleanNewPassword, 10);
 
     const users = await usersRepo.findByPhone(cleanPhone);
     if (users.length === 0) {
@@ -749,7 +834,7 @@ app.post('/api/admin/reset-user-password', requireAuth, requireRole(['admin']), 
       await usersRepo.update(u.id, { password_hash: newHash, password_changed_at: nowIso, token_version: nextVersion });
     }
 
-    await passwordResetsRepo.resolve(cleanPhone, request_id ? parseInt(request_id, 10) : undefined);
+    await passwordResetsRepo.resolve(cleanPhone, parsedReqId ?? undefined);
 
     await logAudit(
       req.user!.id,
@@ -782,8 +867,16 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res:
     }
 
     const { name, address, landmark, email, city, pincode } = req.body;
+    const cleanName = name !== undefined ? String(name).trim() : undefined;
+    const cleanAddress = address !== undefined ? String(address).trim() : undefined;
     const cleanEmail = email !== undefined ? String(email).trim() : undefined;
     const cleanPincode = pincode !== undefined ? String(pincode).trim() : undefined;
+    if (cleanName !== undefined && cleanName.length < 2) {
+      return res.status(400).json({ error: 'Name must be at least 2 characters long.' });
+    }
+    if (cleanAddress !== undefined && cleanAddress.length > 0 && cleanAddress.length < 5) {
+      return res.status(400).json({ error: 'Delivery address must be at least 5 characters long.' });
+    }
     if (cleanEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
       return res.status(400).json({ error: 'Please enter a valid email address.' });
     }
@@ -792,9 +885,9 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res:
     }
 
     const updatedUser = await usersRepo.update(req.user!.id, {
-      ...(name ? { name: name.trim() } : {}),
-      ...(address ? { address: address.trim() } : {}),
-      ...(landmark !== undefined ? { landmark: landmark ? landmark.trim() : null } : {}),
+      ...(cleanName !== undefined ? { name: cleanName } : {}),
+      ...(cleanAddress !== undefined ? { address: cleanAddress || null } : {}),
+      ...(landmark !== undefined ? { landmark: landmark ? String(landmark).trim() : null } : {}),
       ...(cleanEmail !== undefined ? { email: cleanEmail || null } : {}),
       ...(city !== undefined ? { city: String(city).trim() } : {}),
       ...(cleanPincode !== undefined ? { pincode: cleanPincode } : {})
@@ -862,8 +955,8 @@ app.post('/api/addresses', requireAuth, async (req: AuthenticatedRequest, res: R
 
 app.delete('/api/addresses/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
-    if (!Number.isFinite(id)) {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
       return res.status(400).json({ error: 'Invalid address ID.' });
     }
     const result = await addressesRepo.remove(req.user!.id, id);
@@ -1216,7 +1309,8 @@ app.post('/api/admin/delivery-slots', requireAuth, requireRole(['admin']), async
 
 app.put('/api/admin/delivery-slots/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid delivery slot ID.' });
     const { name, time_window, max_orders_per_slot, display_order, is_active } = req.body || {};
     const updated = await deliverySlotsRepo.update(id, {
       ...(name !== undefined && String(name).trim() ? { name: String(name).trim().slice(0, 80) } : {}),
@@ -1235,7 +1329,8 @@ app.put('/api/admin/delivery-slots/:id', requireAuth, requireRole(['admin']), as
 
 app.delete('/api/admin/delivery-slots/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid delivery slot ID.' });
     const ok = await deliverySlotsRepo.deactivate(id);
     if (!ok) return res.status(404).json({ error: 'Delivery slot not found.' });
     await logAudit(req.user!.id, 'admin', 'DELIVERY_SLOT_DELETED', 'delivery_slots', id, `Deactivated delivery slot #${id}`);
@@ -1263,7 +1358,8 @@ app.get('/api/products', async (req: Request, res: Response) => {
 
 app.get('/api/products/:id', async (req: Request, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
     const product = await productsRepo.findById(id);
     if (!product || product.is_deleted || product.is_active === false) {
       return res.status(404).json({ error: 'Product not found.' });
@@ -1415,7 +1511,8 @@ app.post('/api/products', requireAuth, requireRole(['admin']), async (req: Authe
 
 app.put('/api/products/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
     const existing = await productsRepo.findById(id);
     if (!existing || existing.is_deleted) {
       return res.status(404).json({ error: 'Product not found.' });
@@ -1442,7 +1539,10 @@ app.put('/api/products/:id', requireAuth, requireRole(['admin']), async (req: Au
 
     let resolvedCategoryPatch: Record<string, any> = {};
     if (category_id !== undefined) {
-      const nextCatId = Number(category_id);
+      const nextCatId = parsePositiveIntId(category_id);
+      if (!nextCatId) {
+        return res.status(400).json({ error: 'Selected category does not exist.' });
+      }
       const categoryDoc = await categoriesRepo.findById(nextCatId);
       if (!categoryDoc) {
         return res.status(400).json({ error: 'Selected category does not exist.' });
@@ -1489,6 +1589,18 @@ app.put('/api/products/:id', requireAuth, requireRole(['admin']), async (req: Au
         ? (max_order_qty === null || max_order_qty === '' ? null : Number(max_order_qty))
         : (existing.max_order_qty ?? null);
 
+    if (!Number.isFinite(nextMinOrderQty) || nextMinOrderQty <= 0) {
+      return res.status(400).json({ error: 'Minimum order quantity must be greater than 0.' });
+    }
+    if (resolvedType === 'packaged' && !Number.isInteger(nextMinOrderQty)) {
+      return res.status(400).json({ error: 'Minimum order quantity must be a whole number for packaged items.' });
+    }
+    if (nextMaxOrderQty !== null) {
+      if (!Number.isFinite(nextMaxOrderQty) || nextMaxOrderQty <= 0 || nextMaxOrderQty < nextMinOrderQty) {
+        return res.status(400).json({ error: 'Maximum order quantity must be valid and >= minimum order quantity.' });
+      }
+    }
+
     let slabsPatch: Record<string, any> = {};
     if (pricing_slabs !== undefined) {
       const slabCheck = validateAdminPriceSlabs(pricing_slabs, resolvedType);
@@ -1530,7 +1642,8 @@ app.put('/api/products/:id', requireAuth, requireRole(['admin']), async (req: Au
 
 app.put('/api/products/:id/stock', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
     const rawStock = req.body?.stock;
     if (rawStock === undefined || rawStock === null || rawStock === '') {
       return res.status(400).json({ error: 'Stock quantity is required.' });
@@ -1541,26 +1654,25 @@ app.put('/api/products/:id/stock', requireAuth, requireRole(['admin']), async (r
     }
     const newStock = Math.round(parsedStock * 100) / 100;
     const reason = req.body?.reason ? String(req.body.reason).trim() : 'Admin manual stock adjustment';
-    let updated = await productsRepo.adjustStock(id, newStock, reason, req.user!.id);
-    const nextActive =
+    const isActiveOverride =
       newStock <= 0
         ? false
         : typeof req.body?.is_active === 'boolean'
         ? req.body.is_active
         : true;
-    if (updated.is_active !== nextActive) {
-      updated = (await productsRepo.update(id, { is_active: nextActive })) || updated;
-    }
+    const updated = await productsRepo.adjustStock(id, newStock, reason, req.user!.id, isActiveOverride);
     await logAudit(req.user!.id, 'admin', 'ADMIN_STOCK_UPDATED', 'products', id, `Adjusted stock for "${updated.name}" to ${newStock}`);
     res.json(updated);
   } catch (err: any) {
-    res.status(400).json({ error: err.message });
+    const status = err?.message === 'Product not found.' ? 404 : 400;
+    res.status(status).json({ error: err.message });
   }
 });
 
 app.delete('/api/products/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
     const existing = await productsRepo.findById(id);
     if (!existing || existing.is_deleted) {
       return res.status(404).json({ error: 'Product not found.' });
@@ -1590,7 +1702,8 @@ app.get('/api/admin/inventory-logs', requireAuth, requireRole(['admin']), async 
 
 app.put('/api/admin/products/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
     const { is_active, reason } = req.body || {};
     if (typeof is_active !== 'boolean') {
       return res.status(400).json({ error: 'is_active boolean is required.' });
@@ -1622,7 +1735,8 @@ app.put('/api/admin/products/:id/status', requireAuth, requireRole(['admin']), a
 
 app.delete('/api/admin/products/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid product ID.' });
     const existing = await productsRepo.findById(id);
     if (!existing || existing.is_deleted) {
       return res.status(404).json({ error: 'Product not found.' });
@@ -1667,7 +1781,11 @@ app.post('/api/admin/images', requireAuth, requireRole(['admin']), async (req: A
 
 app.delete('/api/admin/images/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const ok = await storeImagesRepo.deleteForStore(0, String(req.params.id || ''));
+    const rawId = String(req.params.id || '').trim();
+    if (!rawId || rawId.length > 128 || rawId.includes('/')) {
+      return res.status(400).json({ error: 'Invalid image ID.' });
+    }
+    const ok = await storeImagesRepo.deleteForStore(0, rawId);
     if (!ok) return res.status(404).json({ error: 'Image not found.' });
     res.json({ message: 'Image removed from library.' });
   } catch (err: any) {
@@ -1712,10 +1830,21 @@ app.post('/api/pricing/calculate-cart', async (req: Request, res: Response) => {
       aggregatedItems.push({ product_id, quantity });
     }
 
+    const validProductIds = Array.from(
+      new Set(
+        aggregatedItems
+          .map(it => parsePositiveIntId(it.product_id))
+          .filter((pid): pid is number => pid !== null)
+      )
+    );
+    const fetchedProducts = await Promise.all(validProductIds.map(pid => productsRepo.findById(pid)));
+    const prefetchedProductMap = new Map<number, ProductDoc | null>();
+    validProductIds.forEach((pid, idx) => prefetchedProductMap.set(pid, fetchedProducts[idx]));
+
     for (const it of aggregatedItems) {
-      const productId = Number(it?.product_id);
+      const productId = parsePositiveIntId(it?.product_id) ?? 0;
       const quantity = Number(it?.quantity);
-      const product = Number.isFinite(productId) && productId > 0 ? await productsRepo.findById(productId) : null;
+      const product = productId > 0 ? prefetchedProductMap.get(productId) || null : null;
 
       if (!product || product.is_deleted || product.is_active === false) {
         const msg = product
@@ -1785,6 +1914,7 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       delivery_type,
       scheduled_date,
       time_slot,
+      delivery_slot_id,
       customer_lat,
       customer_lng
     } = req.body;
@@ -1806,12 +1936,97 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       return res.status(400).json({ error: 'Only Cash on Delivery (COD) is supported.' });
     }
 
-    const cleanPhone = String(customer_phone || req.user!.phone || '').trim().replace(/\D/g, '');
+    const cleanPhone = normalizePhone(customer_phone || req.user!.phone);
     const recipientName = String(customer_name || req.user!.name || '').trim();
     const address = String(delivery_address || req.user!.address || '').trim();
+    const cleanPincode = pincode !== undefined && pincode !== null ? String(pincode).trim() : '';
 
     if (!recipientName || cleanPhone.length < 10 || !address || address.length < 5) {
       return res.status(400).json({ error: 'Recipient name, valid 10-digit mobile number, and complete delivery address are mandatory.' });
+    }
+    if (cleanPincode && !/^\d{6}$/.test(cleanPincode)) {
+      return res.status(400).json({ error: 'Please enter a valid 6-digit Indian PIN code.' });
+    }
+
+    const resolvedDeliveryType = delivery_type === 'scheduled' ? 'scheduled' : 'immediate';
+    let cleanScheduledDate = resolvedDeliveryType === 'scheduled' ? String(scheduled_date || '').trim() : 'Immediate Express';
+    let cleanTimeSlot = resolvedDeliveryType === 'scheduled' ? String(time_slot || '').trim() : 'Within 45-60 mins';
+    let resolvedSlotMeta: {
+      id: number;
+      name: string;
+      time_window: string;
+      max_orders_per_slot: number;
+      activeOrderCountBeforeTx?: number;
+    } | null = null;
+
+    const customerRecentOrders = await ordersRepo.list({ customer_id: req.user!.id });
+
+    if (resolvedDeliveryType === 'scheduled') {
+      if (!cleanScheduledDate) {
+        return res.status(400).json({ error: 'Scheduled delivery date is required.' });
+      }
+      const allSlots = await deliverySlotsRepo.list(true);
+      const activeSlots = allSlots.filter(s => s.is_active !== false);
+
+      let matchedSlot: DeliverySlotDoc | undefined;
+      if (delivery_slot_id !== undefined && delivery_slot_id !== null && delivery_slot_id !== '') {
+        const slotIdNum = parsePositiveIntId(delivery_slot_id);
+        if (!slotIdNum) {
+          return res.status(400).json({ error: 'Invalid delivery slot ID.' });
+        }
+        matchedSlot = activeSlots.find(s => s.id === slotIdNum);
+        if (!matchedSlot) {
+          return res.status(400).json({ error: 'Selected delivery slot is unavailable or inactive.' });
+        }
+        if (!cleanTimeSlot) {
+          cleanTimeSlot = matchedSlot.time_window;
+        }
+      } else {
+        if (!cleanTimeSlot) {
+          return res.status(400).json({ error: 'Please select a scheduled delivery time slot.' });
+        }
+        const normalizedRequested = cleanTimeSlot.toLowerCase();
+        const findSlotMatch = (list: DeliverySlotDoc[]) =>
+          list.find(
+            s =>
+              s.time_window.trim().toLowerCase() === normalizedRequested ||
+              `${s.time_window} (${s.name})`.trim().toLowerCase() === normalizedRequested ||
+              s.name.trim().toLowerCase() === normalizedRequested
+          );
+        matchedSlot = findSlotMatch(activeSlots);
+        if (!matchedSlot) {
+          const inactiveMatch = findSlotMatch(allSlots);
+          if (inactiveMatch) {
+            return res.status(400).json({ error: `Delivery slot "${inactiveMatch.time_window}" is currently inactive.` });
+          }
+          if (activeSlots.length > 0) {
+            return res.status(400).json({ error: 'Selected delivery time slot is invalid or unavailable.' });
+          }
+        }
+      }
+
+      if (matchedSlot) {
+        const allStoreOrders = await ordersRepo.list();
+        const slotWindowLower = matchedSlot.time_window.trim().toLowerCase();
+        const slotCombinedLower = `${matchedSlot.time_window} (${matchedSlot.name})`.trim().toLowerCase();
+        const activeOrderCountBeforeTx = allStoreOrders.filter(
+          o =>
+            o.delivery_type === 'scheduled' &&
+            o.status !== 'cancelled' &&
+            String(o.scheduled_date || '').trim() === cleanScheduledDate &&
+            (o.delivery_slot_id === matchedSlot!.id ||
+              String(o.time_slot || '').trim().toLowerCase() === slotWindowLower ||
+              String(o.time_slot || '').trim().toLowerCase() === slotCombinedLower)
+        ).length;
+
+        resolvedSlotMeta = {
+          id: matchedSlot.id,
+          name: matchedSlot.name,
+          time_window: matchedSlot.time_window,
+          max_orders_per_slot: Math.max(1, Number(matchedSlot.max_orders_per_slot || 30)),
+          activeOrderCountBeforeTx
+        };
+      }
     }
 
     const deliverySettings = await settingsRepo.getDeliverySettings();
@@ -1833,9 +2048,8 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       .map((i: any) => `${Number(i.product_id)}:${Number(i.quantity)}`)
       .sort()
       .join('|');
-    const recentOrders = await ordersRepo.list({ customer_id: req.user!.id });
     const now = Date.now();
-    const candidateOrders = recentOrders.filter(o => {
+    const candidateOrders = customerRecentOrders.filter(o => {
       const orderAgeMs = now - new Date(o.created_at).getTime();
       return (
         orderAgeMs >= 0 &&
@@ -1867,10 +2081,11 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
         idempotencyKey: idempotency_key ? String(idempotency_key) : null,
         address,
         landmark: landmark || '',
-        pincode: pincode || '',
-        deliveryType: delivery_type === 'scheduled' ? 'scheduled' : 'immediate',
-        scheduledDate: scheduled_date || (delivery_type === 'scheduled' ? 'Today' : 'Immediate Express'),
-        timeSlot: time_slot || (delivery_type === 'scheduled' ? '09:00 AM - 12:00 PM' : 'Within 45-60 mins'),
+        pincode: cleanPincode,
+        deliveryType: resolvedDeliveryType,
+        scheduledDate: cleanScheduledDate,
+        timeSlot: cleanTimeSlot,
+        slotMeta: resolvedSlotMeta,
         tipAmount: Number(tip_amount) || 0,
         customerLat: cLat,
         customerLng: cLng,
@@ -1949,7 +2164,8 @@ app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res: Respo
 // Single order details with items
 app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const { order, items } = await ordersRepo.findById(id);
 
     if (!order) {
@@ -1982,7 +2198,8 @@ app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res: R
 // Cancel Order & Restore Stock
 app.post('/api/orders/:id/cancel', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const { reason } = req.body;
 
     if (req.user!.role === 'rider') {
@@ -2018,16 +2235,22 @@ const ALLOWED_ADMIN_ORDER_TRANSITIONS: Record<string, string[]> = {
   placed: ['confirmed', 'packed', 'dispatched', 'cancelled'],
   confirmed: ['packed', 'dispatched', 'cancelled'],
   packed: ['dispatched', 'cancelled'],
-  dispatched: ['delivered', 'cancelled'],
+  dispatched: ['cancelled'],
   delivered: [],
   cancelled: []
 };
 
 app.put('/api/orders/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const { status, rejection_reason } = req.body || {};
-    if (!['confirmed', 'packed', 'dispatched', 'delivered', 'cancelled'].includes(status)) {
+    if (status === 'delivered') {
+      return res.status(400).json({
+        error: 'Orders can only be marked delivered after Delivery Boy 4-digit OTP verification.'
+      });
+    }
+    if (!['confirmed', 'packed', 'dispatched', 'cancelled'].includes(status)) {
       return res.status(400).json({ error: 'Invalid order status.' });
     }
 
@@ -2063,16 +2286,7 @@ app.put('/api/orders/:id/status', requireAuth, requireRole(['admin']), async (re
       return res.json({ ...updated, delivery_otp: undefined });
     }
 
-    const extra =
-      status === 'delivered'
-        ? {
-            payment_status: 'paid' as const,
-            cod_collected: true,
-            cod_collected_at: new Date().toISOString()
-          }
-        : undefined;
-
-    const updated = await ordersRepo.updateStatus(id, status, extra, );
+    const updated = await ordersRepo.updateStatus(id, status);
     if (updated) {
       await logAudit(req.user!.id, 'admin', 'ORDER_STATUS_UPDATED', 'orders', id, `Updated order #${order.order_number} to ${status}`);
     }
@@ -2084,9 +2298,10 @@ app.put('/api/orders/:id/status', requireAuth, requireRole(['admin']), async (re
 
 app.put('/api/orders/:id/assign-rider', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
-    const riderId = parseInt(req.body?.rider_id, 10);
-    if (!Number.isFinite(riderId) || riderId <= 0) {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
+    const riderId = parsePositiveIntId(req.body?.rider_id);
+    if (!riderId) {
       return res.status(400).json({ error: 'Valid delivery partner ID is required.' });
     }
     const rider = await usersRepo.findById(riderId);
@@ -2106,7 +2321,8 @@ app.put('/api/orders/:id/assign-rider', requireAuth, requireRole(['admin']), asy
 
 app.put('/api/orders/:id/delivery-fee', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const fee = Number(req.body?.delivery_fee);
     if (!Number.isFinite(fee) || fee < 0) {
       return res.status(400).json({ error: 'Delivery fee must be a valid non-negative number.' });
@@ -2124,7 +2340,8 @@ app.put('/api/orders/:id/delivery-fee', requireAuth, requireRole(['admin']), asy
 
 app.post('/api/orders/:id/dispatch', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const riderIdRaw = req.body?.rider_id;
     const { order } = await ordersRepo.findById(id);
     if (!order) return res.status(404).json({ error: 'Order not found.' });
@@ -2133,7 +2350,10 @@ app.post('/api/orders/:id/dispatch', requireAuth, requireRole(['admin']), async 
     }
 
     if (riderIdRaw !== undefined && riderIdRaw !== null && riderIdRaw !== '') {
-      const parsed = Number(riderIdRaw);
+      const parsed = parsePositiveIntId(riderIdRaw);
+      if (!parsed) {
+        return res.status(400).json({ error: 'Valid delivery partner ID is required.' });
+      }
       const rider = await usersRepo.findById(parsed);
       if (!rider || rider.role !== 'rider' || rider.is_active === false) {
         return res.status(404).json({ error: 'Selected active delivery partner not found.' });
@@ -2213,7 +2433,8 @@ app.post('/api/admin/riders', requireAuth, requireRole(['admin']), async (req: A
 
 app.put('/api/admin/riders/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid delivery partner ID.' });
     const existing = await usersRepo.findById(id);
     if (!existing || existing.role !== 'rider') {
       return res.status(404).json({ error: 'Delivery partner not found.' });
@@ -2241,7 +2462,8 @@ app.put('/api/admin/riders/:id', requireAuth, requireRole(['admin']), async (req
 
 app.post('/api/admin/riders/:id/reset-password', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid delivery partner ID.' });
     const newPassword = typeof req.body?.new_password === 'string' ? req.body.new_password.trim() : '';
     if (newPassword.length < 6) {
       return res.status(400).json({ error: 'New password must be at least 6 characters.' });
@@ -2365,10 +2587,10 @@ app.get('/api/admin/reports', requireAuth, requireRole(['admin']), async (req: A
     const orders = await ordersRepo.list();
     const deliveredOrders = orders.filter(o => o.status === 'delivered');
 
-    const itemsSnap = await getDocs(collection(firestoreDb, 'order_items'));
-    const allItems = itemsSnap.docs.map(d => d.data());
-    const deliveredOrderIds = new Set(deliveredOrders.map(o => o.id));
-    const deliveredItems = allItems.filter(i => deliveredOrderIds.has(i.order_id));
+    const itemsMap = deliveredOrders.length > 0
+      ? await ordersRepo.listItemsForOrders(deliveredOrders.map(o => o.id))
+      : new Map();
+    const deliveredItems = Array.from(itemsMap.values()).flat();
 
     const products = await productsRepo.list({ includeInactive: true, includeWholesale: true });
     const prodMap = new Map(products.map(p => [p.id, p]));
@@ -2453,32 +2675,41 @@ app.get('/api/purchase-orders', requireAuth, requireRole(['admin']), async (_req
 app.post('/api/purchase-orders', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { supplier_id, items, notes } = req.body || {};
-    const supId = Number(supplier_id);
-    if (!Number.isFinite(supId) || supId <= 0 || !Array.isArray(items) || items.length === 0) {
+    const supId = parsePositiveIntId(supplier_id);
+    if (!supId || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ error: 'Valid supplier and at least one line item are required.' });
     }
-    const normalizedItems: { product_id: number; product_name: string; quantity: number; cost_price: number }[] = [];
+    const parsedEntries: Array<{ pid: number; qty: number; rawCost: unknown }> = [];
     for (const rawItem of items) {
-      const pid = Number(rawItem?.product_id);
+      const pid = parsePositiveIntId(rawItem?.product_id);
       const qty = Number(rawItem?.quantity);
       const rawCost = rawItem?.cost_price ?? rawItem?.unit_cost;
-      if (!Number.isFinite(pid) || pid <= 0 || !Number.isFinite(qty) || qty <= 0) {
+      if (!pid || !Number.isFinite(qty) || qty <= 0) {
         return res.status(400).json({ error: 'Each purchase order item needs a valid product and positive quantity.' });
       }
-      const prod = await productsRepo.findById(pid);
+      parsedEntries.push({ pid, qty, rawCost });
+    }
+    const uniquePoProdIds = Array.from(new Set(parsedEntries.map(e => e.pid)));
+    const fetchedPoProds = await Promise.all(uniquePoProdIds.map(pid => productsRepo.findById(pid)));
+    const poProdMap = new Map<number, ProductDoc | null>();
+    uniquePoProdIds.forEach((pid, idx) => poProdMap.set(pid, fetchedPoProds[idx]));
+
+    const normalizedItems: { product_id: number; product_name: string; quantity: number; cost_price: number }[] = [];
+    for (const entry of parsedEntries) {
+      const prod = poProdMap.get(entry.pid);
       if (!prod || prod.is_deleted) {
-        return res.status(404).json({ error: `Product #${pid} not found.` });
+        return res.status(404).json({ error: `Product #${entry.pid} not found.` });
       }
-      const costPrice = rawCost !== undefined && rawCost !== null && rawCost !== ''
-        ? Number(rawCost)
+      const costPrice = entry.rawCost !== undefined && entry.rawCost !== null && entry.rawCost !== ''
+        ? Number(entry.rawCost)
         : Number(prod.purchase_cost || prod.price || 0);
       if (!Number.isFinite(costPrice) || costPrice < 0) {
         return res.status(400).json({ error: `Invalid purchase cost for "${prod.name}".` });
       }
       normalizedItems.push({
-        product_id: pid,
+        product_id: entry.pid,
         product_name: prod.name,
-        quantity: Math.round(qty * 100) / 100,
+        quantity: Math.round(entry.qty * 100) / 100,
         cost_price: Math.round(costPrice * 100) / 100
       });
     }
@@ -2492,7 +2723,8 @@ app.post('/api/purchase-orders', requireAuth, requireRole(['admin']), async (req
 
 app.post('/api/purchase-orders/:id/receive', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid purchase order ID.' });
     const updated = await purchaseOrdersRepo.receive(id);
     await logAudit(req.user!.id, 'admin', 'PURCHASE_ORDER_RECEIVED', 'purchase_orders', id, `Received stock for PO #${updated.po_number}`);
     res.json({ message: 'Purchase order received and product inventory updated!', purchase_order: updated });
@@ -2521,7 +2753,8 @@ app.get('/api/rider/assigned-orders', requireAuth, requireRole(['rider']), async
 
 app.post('/api/rider/orders/:id/verify-otp-deliver', requireAuth, requireRole(['rider']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const otp = String(req.body?.otp || '').trim();
     if (!/^\d{4}$/.test(otp)) {
       return res.status(400).json({ error: 'Please enter the 4-digit customer Delivery OTP.' });
@@ -2542,7 +2775,8 @@ app.post('/api/rider/orders/:id/verify-otp-deliver', requireAuth, requireRole(['
 
 app.post('/api/rider/orders/:id/report-failed', requireAuth, requireRole(['rider']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid order ID.' });
     const reason = String(req.body?.reason || '').trim();
     if (!reason) {
       return res.status(400).json({ error: 'Please provide a failure reason.' });
@@ -2601,9 +2835,9 @@ app.get('/api/admin/cod-pending', requireAuth, requireRole(['admin']), async (_r
 
 app.post('/api/admin/cod-reconcile', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const riderId = parseInt(req.body?.rider_id, 10);
+    const riderId = parsePositiveIntId(req.body?.rider_id);
     const notes = req.body?.notes ? String(req.body.notes).trim() : undefined;
-    if (!Number.isFinite(riderId) || riderId <= 0) {
+    if (!riderId) {
       return res.status(400).json({ error: 'Valid delivery partner ID is required.' });
     }
     const rec = await codReconciliationsRepo.reconcileRider(riderId, req.user!.id, notes);
@@ -2626,7 +2860,8 @@ app.get('/api/notifications', requireAuth, async (req: AuthenticatedRequest, res
 
 app.put('/api/notifications/:id/read', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid notification ID.' });
     const ok = await notificationsRepo.markRead(id, req.user!.id);
     res.json({ success: ok });
   } catch (err: any) {
@@ -2657,7 +2892,8 @@ app.get('/api/favorites', requireAuth, async (req: AuthenticatedRequest, res: Re
 
 app.post('/api/favorites/:productId', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const productId = parseInt(req.params.productId, 10);
+    const productId = parsePositiveIntId(req.params.productId);
+    if (!productId) return res.status(400).json({ error: 'Invalid product ID.' });
     const isAdded = await favoritesRepo.toggle(req.user!.id, productId);
     res.json({
       is_favorite: isAdded,
@@ -2673,7 +2909,8 @@ app.post('/api/favorites/:productId', requireAuth, async (req: AuthenticatedRequ
 // ----------------------------------------------------
 app.get('/api/products/:productId/reviews', async (req: Request, res: Response) => {
   try {
-    const productId = parseInt(req.params.productId, 10);
+    const productId = parsePositiveIntId(req.params.productId);
+    if (!productId) return res.status(400).json({ error: 'Invalid product ID.' });
     const result = await reviewsRepo.listForProduct(productId);
     res.json(result);
   } catch (err: any) {
@@ -2683,7 +2920,8 @@ app.get('/api/products/:productId/reviews', async (req: Request, res: Response) 
 
 app.post('/api/products/:productId/reviews', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const productId = parseInt(req.params.productId, 10);
+    const productId = parsePositiveIntId(req.params.productId);
+    if (!productId) return res.status(400).json({ error: 'Invalid product ID.' });
     const { rating, review_text } = req.body;
 
     const numRating = parseInt(rating, 10);
@@ -2752,7 +2990,8 @@ app.get('/api/admin/reviews', requireAuth, requireRole(['admin']), async (req: A
 
 app.put('/api/admin/reviews/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid review ID.' });
     const { status } = req.body;
     if (!['approved', 'rejected'].includes(status)) {
       return res.status(400).json({ error: 'Status must be approved or rejected.' });
@@ -2770,7 +3009,8 @@ app.put('/api/admin/reviews/:id/status', requireAuth, requireRole(['admin']), as
 
 app.delete('/api/admin/reviews/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid review ID.' });
     await reviewsRepo.deleteReview(id);
     await logAudit(req.user!.id, 'admin', 'REVIEW_DELETED', 'reviews', id, 'Deleted review');
     res.json({ success: true, message: 'Review deleted successfully.' });
@@ -2789,9 +3029,14 @@ app.post('/api/complaints', requireAuth, async (req: AuthenticatedRequest, res: 
       return res.status(400).json({ error: 'Subject and problem description are required.' });
     }
 
+    let parsedOrderId: number | null = null;
     let orderNumber: string | null = null;
-    if (order_id) {
-      const { order } = await ordersRepo.findById(Number(order_id));
+    if (order_id !== undefined && order_id !== null && order_id !== '') {
+      parsedOrderId = parsePositiveIntId(order_id);
+      if (!parsedOrderId) {
+        return res.status(400).json({ error: 'Invalid referenced order ID.' });
+      }
+      const { order } = await ordersRepo.findById(parsedOrderId);
       if (!order) {
         return res.status(404).json({ error: 'Referenced order not found.' });
       }
@@ -2804,9 +3049,14 @@ app.post('/api/complaints', requireAuth, async (req: AuthenticatedRequest, res: 
       orderNumber = order.order_number;
     }
 
+    let parsedProductId: number | null = null;
     let productName: string | null = null;
-    if (product_id) {
-      const prod = await productsRepo.findById(Number(product_id));
+    if (product_id !== undefined && product_id !== null && product_id !== '') {
+      parsedProductId = parsePositiveIntId(product_id);
+      if (!parsedProductId) {
+        return res.status(400).json({ error: 'Invalid referenced product ID.' });
+      }
+      const prod = await productsRepo.findById(parsedProductId);
       if (!prod) {
         return res.status(404).json({ error: 'Referenced product not found.' });
       }
@@ -2820,9 +3070,9 @@ app.post('/api/complaints', requireAuth, async (req: AuthenticatedRequest, res: 
       reporter_role: req.user!.role,
       store_id: null,
       store_name: 'S Kirana',
-      order_id: order_id ? Number(order_id) : null,
+      order_id: parsedOrderId,
       order_number: orderNumber,
-      product_id: product_id ? Number(product_id) : null,
+      product_id: parsedProductId,
       product_name: productName,
       subject: String(subject).trim(),
       description: String(description).trim(),
@@ -2896,7 +3146,8 @@ app.get('/api/admin/customers', requireAuth, requireRole(['admin']), async (req:
 
 app.get('/api/admin/customers/:id/orders', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid customer ID.' });
     const customer = await usersRepo.findById(id);
     if (!customer || customer.role !== 'customer') {
       return res.status(404).json({ error: 'Customer not found.' });
@@ -2945,7 +3196,8 @@ app.get('/api/admin/customers/:id/orders', requireAuth, requireRole(['admin']), 
 
 app.put('/api/admin/customers/:id/status', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid customer ID.' });
     const { is_active } = req.body;
     const customer = await usersRepo.findById(id);
     if (!customer || customer.role !== 'customer') {
@@ -3006,7 +3258,8 @@ app.post('/api/admin/categories', requireAuth, requireRole(['admin']), async (re
 
 app.put('/api/admin/categories/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid category ID.' });
     const existing = await categoriesRepo.findById(id);
     if (!existing) return res.status(404).json({ error: 'Category not found.' });
 
@@ -3035,7 +3288,8 @@ app.put('/api/admin/categories/:id', requireAuth, requireRole(['admin']), async 
 
 app.delete('/api/admin/categories/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid category ID.' });
     const allProducts = await productsRepo.list({ includeInactive: true, includeWholesale: true });
     if (allProducts.some(p => Number(p.category_id) === id)) {
       return res.status(400).json({
@@ -3062,7 +3316,8 @@ app.get('/api/admin/complaints', requireAuth, requireRole(['admin']), async (req
 
 app.put('/api/admin/complaints/:id', requireAuth, requireRole(['admin']), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const id = parseInt(req.params.id, 10);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: 'Invalid complaint ID.' });
     const { status, admin_notes } = req.body;
     if (!['open', 'in_review', 'resolved', 'rejected'].includes(status)) {
       return res.status(400).json({ error: 'Invalid complaint status.' });
@@ -3134,9 +3389,9 @@ async function startServer() {
   } else {
     const distPath =
       [
-        __dirname,
         path.resolve(__dirname, 'dist'),
-        path.resolve(process.cwd(), 'dist')
+        path.resolve(process.cwd(), 'dist'),
+        __dirname
       ].find(p => fs.existsSync(path.resolve(p, 'index.html'))) || path.resolve(process.cwd(), 'dist');
     app.use(express.static(distPath));
     app.get('*', (req, res) => {

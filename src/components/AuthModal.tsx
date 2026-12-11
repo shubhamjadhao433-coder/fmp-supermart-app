@@ -207,7 +207,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setError(null);
     setResetSuccessMessage(null);
 
-    const cleanPhone = phone.trim().replace(/\D/g, '');
+    const cleanPhone = extractCleanPhone(phone);
     if (cleanPhone.length < 10) {
       setError('Please enter a valid 10-digit registered mobile number.');
       setLoading(false);
@@ -564,9 +564,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <input
                       type="tel"
                       required
-                      maxLength={10}
+                      maxLength={15}
                       value={phone}
-                      onChange={e => setPhone(e.target.value.replace(/\D/g, ''))}
+                      onChange={handlePhoneChange}
                       placeholder="Enter 10-digit registered number"
                       className="w-full pl-9 pr-3 py-2.5 bg-gray-50 border border-gray-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500 outline-hidden font-medium text-gray-900"
                     />

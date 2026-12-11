@@ -721,26 +721,44 @@ export const productsRepo = {
     return true;
   },
 
-  async adjustStock(id: number, newStock: number, reason: string, adminId: number): Promise<ProductDoc> {
+  async adjustStock(
+    id: number,
+    newStock: number,
+    reason: string,
+    adminId: number,
+    isActiveOverride?: boolean
+  ): Promise<ProductDoc> {
     if (!Number.isFinite(newStock) || newStock < 0) {
       throw new Error('Stock quantity cannot be negative.');
     }
     const cleanStock = Math.round(newStock * 100) / 100;
-    const logId = await getNextId('inventory');
     const prodRef = doc(firestoreDb, 'products', String(id));
     return await runTransaction(firestoreDb, async (tx) => {
       const snap = await tx.get(prodRef);
       if (!snap.exists()) throw new Error('Product not found.');
       const prod = snap.data() as ProductDoc;
-      const diff = Math.round((cleanStock - prod.stock) * 100) / 100;
+      if (prod.is_deleted) throw new Error('Product not found.');
+      if (isActiveOverride === true && cleanStock <= 0) {
+        throw new Error('Cannot enable a product with 0 stock. Increase stock first.');
+      }
+      const prevStock = Number(prod.stock || 0);
+      const diff = Math.round((cleanStock - prevStock) * 100) / 100;
+      const nextIsActive =
+        cleanStock <= 0
+          ? false
+          : typeof isActiveOverride === 'boolean'
+          ? isActiveOverride
+          : prod.is_active !== false;
 
-      const updated = {
+      const updated: ProductDoc = {
         ...prod,
         stock: cleanStock,
+        is_active: nextIsActive,
         updated_at: new Date().toISOString()
       };
       tx.set(prodRef, updated, { merge: true });
 
+      const logId = nextUniqueNumericId();
       const logRef = doc(firestoreDb, 'inventory', String(logId));
       tx.set(logRef, {
         id: logId,
@@ -1496,6 +1514,9 @@ export const ordersRepo = {
       note?: string;
     }
   ): Promise<OrderDoc | null> {
+    if (status === 'delivered') {
+      throw new Error('Orders can only be marked delivered via Delivery Boy 4-digit OTP verification.');
+    }
     const ref = doc(firestoreDb, 'orders', String(id));
     return await runTransaction(firestoreDb, async (tx) => {
       const snap = await tx.get(ref);
@@ -1511,9 +1532,6 @@ export const ordersRepo = {
       const updated: OrderDoc = {
         ...order,
         status,
-        ...(status === 'delivered'
-          ? { payment_status: 'paid' as const, cod_collected: true, cod_collected_at: fieldExtras.cod_collected_at || nowIso }
-          : {}),
         ...fieldExtras,
         status_history: [
           ...existingHistory,
@@ -1522,22 +1540,6 @@ export const ordersRepo = {
         updated_at: nowIso
       };
       tx.set(ref, updated, { merge: true });
-
-      if (status === 'delivered') {
-        const payId = nextUniqueNumericId();
-        tx.set(doc(firestoreDb, 'payment_history', String(payId)), {
-          id: payId,
-          order_id: id,
-          order_number: updated.order_number,
-          store_id: null,
-          customer_id: updated.customer_id,
-          amount: updated.total_amount,
-          payment_mode: updated.payment_mode || 'COD',
-          payment_status: 'paid',
-          event: 'payment_collected',
-          created_at: nowIso
-        });
-      }
 
       const labelMap: Record<string, string> = {
         confirmed: 'accepted & confirmed',
@@ -2153,9 +2155,10 @@ export interface DeliverySlotDoc {
 }
 
 export const deliverySlotsRepo = {
-  async list(): Promise<DeliverySlotDoc[]> {
+  async list(includeInactive = false): Promise<DeliverySlotDoc[]> {
     const snap = await getDocs(collection(firestoreDb, 'delivery_slots'));
-    const list = snap.docs.map(d => withDocId<DeliverySlotDoc>(d)).filter(s => s.is_active !== false);
+    const all = snap.docs.map(d => withDocId<DeliverySlotDoc>(d));
+    const list = includeInactive ? all : all.filter(s => s.is_active !== false);
     return list.sort((a, b) => (a.display_order || 0) - (b.display_order || 0) || a.id - b.id);
   },
 
@@ -2450,43 +2453,82 @@ export const purchaseOrdersRepo = {
   },
 
   async create(supplierId: number, items: { product_id: number; product_name: string; quantity: number; cost_price: number }[], notes?: string): Promise<PurchaseOrderDoc> {
-    const supplier = await suppliersRepo.findById(supplierId);
-    if (!supplier) throw new Error('Supplier not found.');
-
-    const poNumber = `PO-KL-${Date.now().toString().slice(-6)}-${crypto.randomInt(10, 99)}`;
-    const poId = nextUniqueNumericId();
-    const nowIso = new Date().toISOString();
-
-    let totalAmount = 0;
-    for (const it of items) totalAmount += Number(it.cost_price) * Number(it.quantity);
-
-    const po: PurchaseOrderDoc = {
-      id: poId,
-      po_number: poNumber,
-      supplier_id: supplierId,
-      supplier_name: supplier.name,
-      status: 'pending',
-      total_amount: Math.round(totalAmount * 100) / 100,
-      notes: notes || null,
-      created_at: nowIso
-    };
-    await setDoc(doc(firestoreDb, 'purchase_orders', String(poId)), po);
-
-    for (const it of items) {
-      const itemId = nextUniqueNumericId();
-      const itemDoc: PurchaseOrderItemDoc = {
-        id: itemId,
-        purchase_order_id: poId,
-        product_id: it.product_id,
-        product_name: it.product_name,
-        quantity: it.quantity,
-        cost_price: it.cost_price,
-        total: Math.round(Number(it.cost_price) * Number(it.quantity) * 100) / 100
-      };
-      await setDoc(doc(firestoreDb, 'purchase_order_items', String(itemId)), itemDoc);
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new Error('At least one purchase order line item is required.');
     }
 
-    return po;
+    const supplierRef = doc(firestoreDb, 'suppliers', String(supplierId));
+    const uniqueProdIds = Array.from(new Set(items.map(it => Number(it.product_id))));
+
+    return await runTransaction(firestoreDb, async (tx) => {
+      const [supplierSnap, prodSnapshots] = await Promise.all([
+        tx.get(supplierRef),
+        Promise.all(
+          uniqueProdIds.map(async pid => {
+            const prodRef = doc(firestoreDb, 'products', String(pid));
+            const prodSnap = await tx.get(prodRef);
+            return { pid, prodSnap };
+          })
+        )
+      ]);
+
+      if (!supplierSnap.exists()) throw new Error('Supplier not found.');
+      const supplier = withDocId<SupplierDoc>(supplierSnap);
+
+      const prodMap = new Map<number, ProductDoc>();
+      for (const { pid, prodSnap } of prodSnapshots) {
+        if (!prodSnap.exists()) throw new Error(`Product #${pid} not found.`);
+        const prod = withDocId<ProductDoc>(prodSnap);
+        if (prod.is_deleted) throw new Error(`Product "${prod.name}" has been deleted.`);
+        prodMap.set(pid, prod);
+      }
+
+      const poNumber = `PO-KL-${Date.now().toString().slice(-6)}-${crypto.randomInt(10, 99)}`;
+      const poId = nextUniqueNumericId();
+      const nowIso = new Date().toISOString();
+
+      let totalAmount = 0;
+      const itemDocs: PurchaseOrderItemDoc[] = [];
+      for (const it of items) {
+        const pid = Number(it.product_id);
+        const qty = Math.round(Number(it.quantity) * 100) / 100;
+        const cost = Math.round(Number(it.cost_price) * 100) / 100;
+        const prod = prodMap.get(pid);
+        if (!prod || !Number.isFinite(qty) || qty <= 0 || !Number.isFinite(cost) || cost < 0) {
+          throw new Error('Each purchase order item must reference a valid product with positive quantity and valid cost.');
+        }
+        const lineTotal = Math.round(cost * qty * 100) / 100;
+        totalAmount += lineTotal;
+        const itemId = nextUniqueNumericId();
+        itemDocs.push({
+          id: itemId,
+          purchase_order_id: poId,
+          product_id: pid,
+          product_name: prod.name || it.product_name,
+          quantity: qty,
+          cost_price: cost,
+          total: lineTotal
+        });
+      }
+
+      const po: PurchaseOrderDoc = {
+        id: poId,
+        po_number: poNumber,
+        supplier_id: supplierId,
+        supplier_name: supplier.name,
+        status: 'pending',
+        total_amount: Math.round(totalAmount * 100) / 100,
+        notes: notes || null,
+        created_at: nowIso
+      };
+
+      tx.set(doc(firestoreDb, 'purchase_orders', String(poId)), po);
+      for (const itemDoc of itemDocs) {
+        tx.set(doc(firestoreDb, 'purchase_order_items', String(itemDoc.id)), itemDoc);
+      }
+
+      return po;
+    });
   },
 
   async receive(id: number): Promise<PurchaseOrderDoc> {
@@ -2501,6 +2543,7 @@ export const purchaseOrdersRepo = {
       if (!poSnap.exists()) throw new Error('Purchase order not found.');
       const po = withDocId<PurchaseOrderDoc>(poSnap);
       if (po.status === 'received') throw new Error('Purchase order has already been received.');
+      if (items.length === 0) throw new Error('Purchase order has no line items to receive.');
 
       // Read all referenced products BEFORE any writes
       const uniqueProdIds = Array.from(new Set(items.map(it => Number(it.product_id)).filter(pid => pid > 0)));
@@ -2513,18 +2556,28 @@ export const purchaseOrdersRepo = {
       );
       const prodStateMap = new Map<number, { prodRef: ReturnType<typeof doc>; stock: number }>();
       for (const { pid, prodRef, prodSnap } of prodSnapshots) {
-        if (prodSnap.exists()) {
-          const pData = prodSnap.data() as ProductDoc;
-          prodStateMap.set(pid, { prodRef, stock: Number(pData.stock || 0) });
+        if (!prodSnap.exists()) {
+          throw new Error(`Cannot receive stock: Product #${pid} no longer exists.`);
         }
+        const pData = prodSnap.data() as ProductDoc;
+        if (pData.is_deleted) {
+          throw new Error(`Cannot receive stock: Product "${pData.name}" (#${pid}) has been deleted.`);
+        }
+        prodStateMap.set(pid, { prodRef, stock: Number(pData.stock || 0) });
       }
 
       const nowIso = new Date().toISOString();
 
       for (const it of items) {
         const entry = prodStateMap.get(Number(it.product_id));
-        if (!entry) continue;
-        const newStock = Math.round((entry.stock + Number(it.quantity || 0)) * 100) / 100;
+        if (!entry) {
+          throw new Error(`Cannot receive stock: Invalid product #${it.product_id} on purchase order.`);
+        }
+        const addQty = Math.round(Number(it.quantity || 0) * 100) / 100;
+        if (!Number.isFinite(addQty) || addQty <= 0) {
+          throw new Error(`Invalid item quantity on purchase order #${po.po_number}.`);
+        }
+        const newStock = Math.round((entry.stock + addQty) * 100) / 100;
         entry.stock = newStock;
         tx.update(entry.prodRef, { stock: newStock, updated_at: nowIso });
 
@@ -2533,7 +2586,7 @@ export const purchaseOrdersRepo = {
           id: logId,
           product_id: it.product_id,
           change_type: 'purchase_receive',
-          quantity_change: it.quantity,
+          quantity_change: addQty,
           stock_after: newStock,
           reference_id: po.po_number,
           notes: `Received via PO ${po.po_number}`,
@@ -2574,7 +2627,7 @@ export const codReconciliationsRepo = {
     const orders = await ordersRepo.list();
 
     const pendingOrders = orders.filter(
-      o => o.cod_collected === true && (o.cod_reconciled === false || !o.cod_reconciled)
+      o => o.status === 'delivered' && o.cod_collected === true && (o.cod_reconciled === false || !o.cod_reconciled)
     );
 
     const riderSummaryMap: Record<number, { count: number; total: number }> = {};
@@ -2740,7 +2793,7 @@ export const passwordResetsRepo = {
     if (requestId) {
       const ref = doc(firestoreDb, 'password_reset_requests', String(requestId));
       const snap = await getDoc(ref);
-      if (snap.exists()) {
+      if (snap.exists() && snap.data()?.phone === phone) {
         await updateDoc(ref, {
           status: 'resolved',
           resolved_at: new Date().toISOString()

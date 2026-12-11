@@ -139,6 +139,7 @@ export interface Order {
   delivery_type?: 'immediate' | 'scheduled';
   scheduled_date?: string;
   time_slot?: string;
+  delivery_slot_id?: number | null;
   rider_id?: number;
   rider_name?: string;
   rider_phone?: string;

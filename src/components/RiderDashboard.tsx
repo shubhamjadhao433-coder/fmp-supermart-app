@@ -380,9 +380,9 @@ export const RiderDashboard: React.FC<RiderDashboardProps> = ({
                         <div className="space-y-1">
                           <div className="text-[11px] font-bold text-gray-700">Items to Handover ({order.items.length}):</div>
                           <div className="flex flex-wrap gap-1.5">
-                            {order.items.map(item => (
+                            {order.items.map((item, idx) => (
                               <span
-                                key={item.id}
+                                key={item.id ?? `${order.id}-item-${item.product_id}-${idx}`}
                                 className="bg-white border border-gray-200 px-2.5 py-1 rounded-lg text-[11px] font-medium text-gray-800"
                               >
                                 {item.product_name} × <strong>{item.quantity}</strong> ({item.unit})

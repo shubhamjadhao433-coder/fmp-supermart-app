@@ -384,7 +384,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Order Actions
   const handleStepOrderStatus = async (
     orderId: number,
-    status: 'confirmed' | 'packed' | 'dispatched' | 'delivered' | 'cancelled'
+    status: 'confirmed' | 'packed' | 'dispatched' | 'cancelled'
   ) => {
     try {
       await api.updateOrderStatus(orderId, status);
@@ -538,6 +538,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
 
+    const stockVal = Number(productForm.stock || 0);
+    if (!Number.isFinite(stockVal) || stockVal < 0) {
+      showToast('Stock quantity cannot be negative.', 'error');
+      return;
+    }
+
     setSavingProduct(true);
     try {
       const payload: Partial<Product> = {
@@ -549,13 +555,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         mrp: mrp >= price ? mrp : price,
         purchase_cost: productForm.purchase_cost.trim() ? Number(productForm.purchase_cost) : null,
         supplier_id: productForm.supplier_id ? Number(productForm.supplier_id) : null,
-        stock: Number(productForm.stock || 0),
+        stock: stockVal,
         product_type: productForm.product_type,
         min_order_qty: Number(productForm.min_order_qty || 1),
         max_order_qty: productForm.max_order_qty.trim() ? Number(productForm.max_order_qty) : null,
         image_url: productForm.image_url.trim() || undefined,
         description: productForm.description.trim() || undefined,
-        is_active: productForm.is_active,
+        is_active: stockVal > 0 ? productForm.is_active : false,
         pricing_slabs: productForm.pricing_slabs.filter(s => Number(s.min_qty) > 0 && Number(s.price_per_unit) > 0)
       };
 
@@ -2202,7 +2208,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                   <div className="space-y-1.5">
                     {deliverySettings.delivery_slabs.map((sl, idx) => (
-                      <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                      <div key={`slab-${idx}-${sl.min_km}-${sl.max_km}`} className="grid grid-cols-12 gap-1.5 items-center">
                         <input
                           type="number"
                           step="0.5"
@@ -3120,7 +3126,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </div>
                 {productForm.pricing_slabs.map((slab, idx) => (
-                  <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                  <div key={`pslab-${idx}-${slab.min_qty}`} className="grid grid-cols-12 gap-1.5 items-center">
                     <input
                       type="number"
                       step="0.5"
@@ -3194,14 +3200,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 />
               </div>
 
-              <label className="flex items-center gap-2 font-bold text-gray-700 cursor-pointer">
+              <label className={`flex items-center gap-2 font-bold ${Number(productForm.stock || 0) <= 0 ? 'text-gray-400 cursor-not-allowed' : 'text-gray-700 cursor-pointer'}`}>
                 <input
                   type="checkbox"
-                  checked={productForm.is_active}
+                  disabled={Number(productForm.stock || 0) <= 0}
+                  checked={Number(productForm.stock || 0) > 0 && productForm.is_active}
                   onChange={e => setProductForm({ ...productForm, is_active: e.target.checked })}
-                  className="w-4 h-4 text-purple-700 rounded"
+                  className="w-4 h-4 text-purple-700 rounded disabled:opacity-50"
                 />
-                <span>Product Visible &amp; Active on Storefront</span>
+                <span>
+                  Product Visible &amp; Active on Storefront
+                  {Number(productForm.stock || 0) <= 0 ? ' (Requires stock > 0)' : ''}
+                </span>
               </label>
 
               <div className="flex justify-end gap-2 pt-2">
@@ -3263,7 +3273,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </div>
                 {poItems.map((row, idx) => (
-                  <div key={idx} className="grid grid-cols-12 gap-1.5 items-center">
+                  <div key={`po-item-${idx}-${row.product_id || 'new'}`} className="grid grid-cols-12 gap-1.5 items-center">
                     <select
                       value={row.product_id}
                       onChange={e => {

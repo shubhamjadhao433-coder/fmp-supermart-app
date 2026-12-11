@@ -82,6 +82,7 @@ interface CustomerAppProps {
   onCloseOrders: () => void;
   onOpenOrders?: () => void;
   onOrderPlaced: (order: Order) => void;
+  onUserUpdate?: (user: User) => void;
   onLogout?: () => void;
 }
 
@@ -250,6 +251,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   onCloseOrders,
   onOpenOrders,
   onOrderPlaced,
+  onUserUpdate,
   onLogout,
 }) => {
   // Store Catalog & Platform Config State
@@ -376,11 +378,11 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     '06:00 PM - 09:00 PM (Night Slot)'
   ];
 
+  const activeConfiguredSlots = deliverySlots.filter(s => s.is_active !== false);
+
   const availableSlotOptions =
-    deliverySlots.filter(s => s.is_active !== false).length > 0
-      ? deliverySlots
-          .filter(s => s.is_active !== false)
-          .map(s => `${s.time_window} (${s.name})`)
+    activeConfiguredSlots.length > 0
+      ? activeConfiguredSlots.map(s => `${s.time_window} (${s.name})`)
       : fallbackSlots;
 
   const next7Days = React.useMemo(
@@ -966,9 +968,10 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       setProfileMessage('Address & profile updated successfully!');
       setIsEditingAddress(false);
       if (res.user) {
-        currentUser.name = res.user.name;
-        currentUser.address = res.user.address;
-        currentUser.landmark = res.user.landmark;
+        authStorage.setUser(res.user);
+        if (onUserUpdate) {
+          onUserUpdate(res.user);
+        }
       }
     } catch (err: any) {
       setProfileMessage(err.message || 'Failed to update profile.');
@@ -1106,6 +1109,12 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     setCheckoutError(null);
 
     try {
+      const matchedSlot =
+        deliveryType === 'scheduled'
+          ? activeConfiguredSlots.find(
+              s => `${s.time_window} (${s.name})` === scheduledSlot || s.time_window === scheduledSlot
+            )
+          : undefined;
       const payload = {
         items: cart.map(i => ({ product_id: i.product.id, quantity: i.quantity })),
         payment_mode: 'COD' as const,
@@ -1117,7 +1126,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
         pincode: selectedAreaMeta.pincode || currentUser?.pincode || '',
         delivery_type: deliveryType,
         scheduled_date: deliveryType === 'scheduled' ? scheduledDate : 'Immediate Express',
-        time_slot: deliveryType === 'scheduled' ? scheduledSlot : 'Within 30-45 mins',
+        time_slot: deliveryType === 'scheduled' ? (matchedSlot?.time_window || scheduledSlot) : 'Within 30-45 mins',
+        delivery_slot_id: deliveryType === 'scheduled' && matchedSlot ? matchedSlot.id : undefined,
         tip_amount: tipAmount,
         customer_lat: customerLat,
         customer_lng: customerLng
@@ -3004,8 +3014,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             onChange={e => setScheduledDate(e.target.value)}
                             className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold"
                           >
-                            {next7Days.map((d, i) => (
-                              <option key={i} value={d}>
+                            {next7Days.map(d => (
+                              <option key={d} value={d}>
                                 {d}
                               </option>
                             ))}
@@ -3016,8 +3026,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             onChange={e => setScheduledSlot(e.target.value)}
                             className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold"
                           >
-                            {availableSlotOptions.map((s, i) => (
-                              <option key={i} value={s}>
+                            {availableSlotOptions.map(s => (
+                              <option key={s} value={s}>
                                 {s}
                               </option>
                             ))}

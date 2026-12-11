@@ -451,6 +451,10 @@ export default function App() {
           onCloseOrders={() => setIsOrdersOpen(false)}
           onOpenOrders={() => setIsOrdersOpen(true)}
           onOrderPlaced={() => setIsOrdersOpen(true)}
+          onUserUpdate={updatedUser => {
+            setCurrentUser(updatedUser);
+            authStorage.setUser(updatedUser);
+          }}
           onLogout={handleLogout}
         />
       </main>
