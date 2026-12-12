@@ -52,6 +52,8 @@ async function main() {
   let supplierId = 0;
   let createdProductId = 0;
   let secondProductId = 0;
+  let raceProductAId = 0;
+  let raceProductBId = 0;
   let createdSlotId = 0;
   let uploadedImageId = '';
 
@@ -542,8 +544,9 @@ async function main() {
             landmark: 'Park Gate',
             pincode: '444105',
             delivery_type: 'scheduled',
-            scheduled_date: 'Tomorrow',
-            time_slot: '09:00 AM - 12:00 PM',
+            scheduled_date: `TestDate-${suffix}`,
+            delivery_slot_id: createdSlotId,
+            time_slot: '05:00 PM - 07:00 PM',
             customer_lat: 20.4841,
             customer_lng: 77.4879
           })
@@ -812,6 +815,7 @@ async function main() {
         body: JSON.stringify({ phone: customerPhone, password: newCustPass })
       });
       assert.strictEqual(newLoginRes.status, 200);
+      customerToken = (await newLoginRes.json()).token;
     });
 
     // 10. Static Architecture Verification (Zero StoreOwnerDashboard / Single Dark-Store Only)
@@ -823,6 +827,107 @@ async function main() {
       );
       const appTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
       assert.ok(appTsx.includes('RiderDashboard') && !appTsx.includes('StoreOwnerDashboard'));
+    });
+
+    // 11. Stock Cap (5 max), Over-Request Rejection (8 on 5), Failed-Order Rollback & Simultaneous Overselling Guard
+    await test('Stock=5 limit, 8-unit rejection, failed multi-item zero-deduction & simultaneous overselling guard', async () => {
+      const createTempProd = async (nameSuffix: string, initialStock: number) => {
+        const res = await fetch(`${baseUrl}/api/products`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+          body: JSON.stringify({
+            name: `Stock Race Item ${nameSuffix} ${suffix}`,
+            category_id: 1,
+            price: 120,
+            mrp: 140,
+            purchase_cost: 90,
+            unit: '1 unit',
+            stock: initialStock,
+            min_order_qty: 1,
+            max_order_qty: 20,
+            is_active: true
+          })
+        });
+        assert.strictEqual(res.status, 201);
+        return (await res.json()).id as number;
+      };
+
+      raceProductAId = await createTempProd('A', 5);
+      raceProductBId = await createTempProd('B', 5);
+
+      const submitOrder = (token: string, orderItems: { product_id: number; quantity: number }[], key: string) =>
+        fetch(`${baseUrl}/api/orders`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({
+            payment_mode: 'COD',
+            idempotency_key: `${key}_${suffix}`,
+            items: orderItems,
+            delivery_address: 'Stock Test Address, Karanja Lad',
+            landmark: 'Main Chowk',
+            pincode: '444105',
+            customer_lat: 20.4841,
+            customer_lng: 77.4879
+          })
+        });
+
+      // 1) Requesting 8 when stock=5 must reject cleanly without changing stock
+      const overRes = await submitOrder(customerToken, [{ product_id: raceProductAId, quantity: 8 }], 'over_8_on_5');
+      assert.strictEqual(overRes.status, 400, 'Requesting 8 units when stock is 5 must return 400');
+      assert.strictEqual((await productsRepo.findById(raceProductAId))?.stock, 5);
+
+      // 2) Failed multi-item order (A=3 valid, B=8 invalid) must NOT deduct stock from A or B
+      const failedMultiRes = await submitOrder(
+        customerToken,
+        [
+          { product_id: raceProductAId, quantity: 3 },
+          { product_id: raceProductBId, quantity: 8 }
+        ],
+        'multi_fail_rollback'
+      );
+      assert.strictEqual(failedMultiRes.status, 400, 'Failed multi-item order must return 400');
+      assert.strictEqual((await productsRepo.findById(raceProductAId))?.stock, 5, 'Item A stock must remain 5 on failed order');
+      assert.strictEqual((await productsRepo.findById(raceProductBId))?.stock, 5, 'Item B stock must remain 5 on failed order');
+
+      // 3) Requesting exact stock=5 succeeds cleanly and leaves stock=0, then 6th unit fails
+      const exactRes = await submitOrder(customerToken, [{ product_id: raceProductAId, quantity: 5 }], 'exact_5_on_5');
+      assert.strictEqual(exactRes.status, 201, 'Ordering exact available stock (5) must succeed');
+      const exactOrderId = (await exactRes.json()).order.id;
+      assert.strictEqual((await productsRepo.findById(raceProductAId))?.stock, 0);
+
+      const postZeroRes = await submitOrder(customer2Token, [{ product_id: raceProductAId, quantity: 1 }], 'after_zero');
+      assert.strictEqual(postZeroRes.status, 400, 'Ordering after stock reaches 0 must fail');
+      assert.strictEqual((await productsRepo.findById(raceProductAId))?.stock, 0);
+
+      // Cancel exact order -> restores stock to 5
+      const cancelExact = await fetch(`${baseUrl}/api/orders/${exactOrderId}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({ reason: 'Restore stock to 5 for race check' })
+      });
+      assert.strictEqual(cancelExact.status, 200);
+      assert.strictEqual((await productsRepo.findById(raceProductAId))?.stock, 5);
+
+      // 4) Simultaneous race: 2 concurrent orders of 4 units each on stock=5 (4+4=8 > 5)
+      const [simA1, simA2] = await Promise.all([
+        submitOrder(customerToken, [{ product_id: raceProductAId, quantity: 4 }], 'sim_a1'),
+        submitOrder(customer2Token, [{ product_id: raceProductAId, quantity: 4 }], 'sim_a2')
+      ]);
+      const statusesA = [simA1.status, simA2.status].sort((a, b) => a - b);
+      assert.deepStrictEqual(statusesA, [201, 400], `Expected exactly one 201 and one 400 in 4+4 race, got ${statusesA}`);
+      assert.strictEqual((await productsRepo.findById(raceProductAId))?.stock, 1, 'Remaining stock after one 4-unit win must be 1');
+
+      // 5) Simultaneous race: 3 concurrent orders of 2 units each on stock=5 (2+2+2=6 > 5)
+      const [simB1, simB2, simB3] = await Promise.all([
+        submitOrder(customerToken, [{ product_id: raceProductBId, quantity: 2 }], 'sim_b1'),
+        submitOrder(customer2Token, [{ product_id: raceProductBId, quantity: 2 }], 'sim_b2'),
+        submitOrder(adminToken, [{ product_id: raceProductBId, quantity: 2 }], 'sim_b3')
+      ]);
+      const successCountB = [simB1, simB2, simB3].filter(r => r.status === 201).length;
+      const failCountB = [simB1, simB2, simB3].filter(r => r.status === 400).length;
+      assert.strictEqual(successCountB, 2, `Expected exactly 2 wins out of 3x2-unit race on stock=5, got ${successCountB}`);
+      assert.strictEqual(failCountB, 1, `Expected 1 rejection out of 3x2-unit race on stock=5, got ${failCountB}`);
+      assert.strictEqual((await productsRepo.findById(raceProductBId))?.stock, 1, 'Remaining stock after 2x2-unit wins must be 1');
     });
   } finally {
     // Cleanup synthetic test records/settings so existing database stays clean
@@ -848,6 +953,18 @@ async function main() {
       }
       if (secondProductId && adminToken) {
         await fetch(`${baseUrl}/api/products/${secondProductId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` }
+        });
+      }
+      if (raceProductAId && adminToken) {
+        await fetch(`${baseUrl}/api/products/${raceProductAId}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${adminToken}` }
+        });
+      }
+      if (raceProductBId && adminToken) {
+        await fetch(`${baseUrl}/api/products/${raceProductBId}`, {
           method: 'DELETE',
           headers: { Authorization: `Bearer ${adminToken}` }
         });

@@ -1032,7 +1032,7 @@ export const ordersRepo = {
       for (const it of items) {
         const pid = Number(it?.product_id);
         const qty = Number(it?.quantity);
-        if (!Number.isFinite(pid) || pid <= 0 || !Number.isFinite(qty) || qty <= 0) {
+        if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isFinite(qty) || qty <= 0) {
           throw new Error('Each order item must specify a valid product ID and positive quantity.');
         }
         aggregatedMap.set(pid, Math.round(((aggregatedMap.get(pid) || 0) + qty) * 100) / 100);
@@ -1138,7 +1138,12 @@ export const ordersRepo = {
 
       for (let vIdx = 0; vIdx < validatedItems.length; vIdx++) {
         const vi = validatedItems[vIdx];
-        const newStock = Math.max(0, Math.round((vi.product.stock - vi.requestedQty) * 100) / 100);
+        const newStock = Math.round((Number(vi.product.stock) - vi.requestedQty) * 100) / 100;
+        if (newStock < 0) {
+          throw new Error(
+            `Only ${vi.product.stock} ${vi.productType === 'loose' ? 'kg/units' : 'units'} available in stock for "${vi.product.name}".`
+          );
+        }
         const prodRef = doc(firestoreDb, 'products', String(vi.product.id));
         tx.update(prodRef, {
           stock: newStock,
