@@ -266,6 +266,38 @@ async function main() {
       assert.strictEqual(pubProd.purchase_cost, undefined, 'Public API must strip purchase_cost');
       assert.strictEqual(pubProd.supplier_id, undefined, 'Public API must strip supplier_id');
 
+      // Verify public GET /api/categories & GET /api/products show newly created active products and hide disabled ones
+      const pubCatsRes = await fetch(`${baseUrl}/api/categories`);
+      assert.strictEqual(pubCatsRes.status, 200);
+      const pubCats = await pubCatsRes.json();
+      assert.ok(Array.isArray(pubCats) && pubCats.length > 0, 'Public categories must return active sections');
+
+      const pubListRes = await fetch(`${baseUrl}/api/products`);
+      assert.strictEqual(pubListRes.status, 200);
+      const pubList = await pubListRes.json();
+      const matchedPub = pubList.find((p: any) => p.id === createdProductId);
+      assert.ok(matchedPub, 'Newly created active product must appear in public GET /api/products');
+      assert.ok(matchedPub.category_name && matchedPub.category_slug, 'Public product must include category mapping');
+
+      // Disable & re-enable product via Admin status route -> must hide then reappear on public storefront
+      const disableRes = await fetch(`${baseUrl}/api/admin/products/${createdProductId}/status`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ is_active: false, reason: 'Catalog visibility test' })
+      });
+      assert.strictEqual(disableRes.status, 200);
+      const hiddenList = await (await fetch(`${baseUrl}/api/products`)).json();
+      assert.strictEqual(hiddenList.some((p: any) => p.id === createdProductId), false, 'Disabled product must be hidden from public catalog');
+
+      const enableRes = await fetch(`${baseUrl}/api/admin/products/${createdProductId}/status`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ is_active: true, reason: 'Restore catalog visibility test' })
+      });
+      assert.strictEqual(enableRes.status, 200);
+      const restoredList = await (await fetch(`${baseUrl}/api/products`)).json();
+      assert.strictEqual(restoredList.some((p: any) => p.id === createdProductId), true, 'Re-enabled product must reappear in public catalog');
+
       // Verify Admin catalog exposes wholesale fields
       const admProdsRes = await fetch(`${baseUrl}/api/admin/products`, {
         headers: { Authorization: `Bearer ${adminToken}` }

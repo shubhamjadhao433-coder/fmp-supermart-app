@@ -145,7 +145,26 @@ async function fetchWithAuth(url: string, options: RequestInit = {}) {
     headers
   });
 
-  const data = await response.json().catch(() => null);
+  if (response.status === 204) {
+    return null;
+  }
+
+  const contentType = response.headers.get('content-type') || '';
+  const text = await response.text().catch(() => '');
+  let data: any = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      if (response.ok) {
+        throw new Error(
+          contentType.includes('text/html')
+            ? 'API returned an HTML page instead of JSON. Please check backend server routing.'
+            : 'Server returned an invalid JSON response.'
+        );
+      }
+    }
+  }
 
   if (!response.ok) {
     if (
@@ -223,15 +242,25 @@ export const api = {
   },
 
   // Public Catalog
-  getCategories: (): Promise<Category[]> => fetchWithAuth('/api/categories'),
+  getCategories: async (): Promise<Category[]> => {
+    const data = await fetchWithAuth('/api/categories');
+    if (!Array.isArray(data)) {
+      throw new Error('Invalid categories response from server.');
+    }
+    return data;
+  },
 
-  getProducts: (params?: { category?: string; search?: string; in_stock?: boolean }): Promise<Product[]> => {
+  getProducts: async (params?: { category?: string; search?: string; in_stock?: boolean }): Promise<Product[]> => {
     const q = new URLSearchParams();
     if (params?.category) q.set('category', params.category);
     if (params?.search) q.set('search', params.search);
     if (params?.in_stock) q.set('in_stock', 'true');
     const qs = q.toString();
-    return fetchWithAuth(`/api/products${qs ? `?${qs}` : ''}`);
+    const data = await fetchWithAuth(`/api/products${qs ? `?${qs}` : ''}`);
+    if (!Array.isArray(data)) {
+      throw new Error('Invalid products response from server.');
+    }
+    return data;
   },
 
   // Delivery Settings, Quotes & Slots

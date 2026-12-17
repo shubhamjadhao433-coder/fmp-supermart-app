@@ -19,6 +19,7 @@ import {
 } from 'firebase/firestore';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import {
@@ -30,11 +31,19 @@ import {
 } from '../shared/quantityPricing.ts';
 import { matchesProductSearch } from '../shared/productSearch.ts';
 
-// Load config safely
+const __firestoreDir = path.dirname(fileURLToPath(import.meta.url));
+
+// Load config safely across dev, dist/server.js, and serverless runtimes
 let firebaseConfig: any = null;
 try {
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  if (fs.existsSync(configPath)) {
+  const candidatePaths = [
+    path.resolve(process.cwd(), 'firebase-applet-config.json'),
+    path.resolve(__firestoreDir, 'firebase-applet-config.json'),
+    path.resolve(__firestoreDir, '..', 'firebase-applet-config.json'),
+    path.resolve(__firestoreDir, '../..', 'firebase-applet-config.json')
+  ];
+  const configPath = candidatePaths.find(p => fs.existsSync(p));
+  if (configPath) {
     firebaseConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   }
 } catch (e) {
@@ -229,13 +238,13 @@ export const categoriesRepo = {
   async findById(id: number): Promise<CategoryDoc | null> {
     const ref = doc(firestoreDb, 'categories', String(id));
     const snap = await getDoc(ref);
-    return snap.exists() ? (snap.data() as CategoryDoc) : null;
+    return snap.exists() ? withDocId<CategoryDoc>(snap) : null;
   },
 
   async findBySlug(slug: string): Promise<CategoryDoc | null> {
     const q = query(collection(firestoreDb, 'categories'), where('slug', '==', slug));
     const snap = await getDocs(q);
-    return snap.empty ? null : (snap.docs[0].data() as CategoryDoc);
+    return snap.empty ? null : withDocId<CategoryDoc>(snap.docs[0]);
   },
 
   async create(data: Omit<CategoryDoc, 'id'>, customId?: number): Promise<CategoryDoc> {
@@ -587,25 +596,28 @@ export const productsRepo = {
     }
 
     const categories = await categoriesRepo.list(true);
-    const catMap = new Map(categories.map(c => [c.id, c]));
+    const catMap = new Map(categories.map(c => [Number(c.id), c]));
 
-    // Reviews summary map (query only approved reviews instead of scanning all reviews)
-    const reviewsSnap = await getDocs(query(collection(firestoreDb, 'reviews'), where('status', '==', 'approved')));
-    const approvedReviews = reviewsSnap.docs.map(d => d.data());
-
+    // Reviews summary map (non-fatal if reviews read fails so product catalog still loads)
     const ratingMap: Record<number, { count: number; sum: number }> = {};
-    for (const r of approvedReviews) {
-      if (!ratingMap[r.product_id]) ratingMap[r.product_id] = { count: 0, sum: 0 };
-      ratingMap[r.product_id].count++;
-      ratingMap[r.product_id].sum += Number(r.rating) || 5;
+    try {
+      const reviewsSnap = await getDocs(query(collection(firestoreDb, 'reviews'), where('status', '==', 'approved')));
+      const approvedReviews = reviewsSnap.docs.map(d => d.data());
+      for (const r of approvedReviews) {
+        if (!ratingMap[r.product_id]) ratingMap[r.product_id] = { count: 0, sum: 0 };
+        ratingMap[r.product_id].count++;
+        ratingMap[r.product_id].sum += Number(r.rating) || 5;
+      }
+    } catch (err) {
+      console.warn('[Firestore] Approved reviews summary unavailable during catalog list:', (err as any)?.message || err);
     }
 
     if (filters?.category && filters.category !== 'all') {
       const targetCat = String(filters.category).trim().toLowerCase();
       const matchCat = categories.find(
         c =>
-          c.slug.toLowerCase() === targetCat ||
-          c.name.toLowerCase() === targetCat ||
+          String(c.slug || '').trim().toLowerCase() === targetCat ||
+          String(c.name || '').trim().toLowerCase() === targetCat ||
           String(c.id) === targetCat
       );
       if (matchCat) {
@@ -618,7 +630,7 @@ export const productsRepo = {
     if (filters?.search && filters.search.trim()) {
       const searchStr = filters.search;
       products = products.filter(p => {
-        const cat = catMap.get(p.category_id);
+        const cat = catMap.get(Number(p.category_id));
         return matchesProductSearch(
           {
             id: p.id,
@@ -645,7 +657,7 @@ export const productsRepo = {
     const includeWholesale = Boolean(filters?.includeWholesale);
 
     return products.map(p => {
-      const cat = catMap.get(p.category_id);
+      const cat = catMap.get(Number(p.category_id));
       const r = ratingMap[p.id];
       const count = r ? r.count : 0;
       const avg = count > 0 ? Number((r.sum / count).toFixed(1)) : 0;
@@ -654,6 +666,7 @@ export const productsRepo = {
       const pricingSlabs = normalizeProductPriceSlabs(p.pricing_slabs, productType === 'loose' ? 'kg' : '');
       const enriched = {
         ...p,
+        category_id: Number(p.category_id) || p.category_id,
         store_name: p.store_name || 'S Kirana',
         product_type: productType,
         min_order_qty: p.min_order_qty && Number(p.min_order_qty) > 0 ? Number(p.min_order_qty) : 1,
@@ -679,7 +692,7 @@ export const productsRepo = {
     const ref = doc(firestoreDb, 'products', String(id));
     const snap = await getDoc(ref);
     if (!snap.exists()) return null;
-    const p = snap.data() as ProductDoc;
+    const p = withDocId<ProductDoc>(snap);
     const productType = normalizeProductType(p.product_type, p.unit);
     return {
       ...p,

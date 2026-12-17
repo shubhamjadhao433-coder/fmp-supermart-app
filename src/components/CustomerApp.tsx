@@ -265,6 +265,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const [sortBy, setSortBy] = useState<'featured' | 'price_low' | 'price_high' | 'rating' | 'discount'>('featured');
   const [onlyInStock, setOnlyInStock] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(true);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
 
   // Active Bottom Nav Tab
   const [activeNav, setActiveNav] = useState<'home' | 'categories' | 'favorites' | 'orders' | 'profile'>('home');
@@ -549,33 +550,61 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   // Load Catalog & Dark-Store Settings
   const loadCatalogData = async () => {
     setLoading(true);
+    setCatalogError(null);
     try {
-      const [cats, prods, delivSettings, slotsRes, platSettings] = await Promise.all([
-        api.getCategories().catch(() => []),
-        api.getProducts().catch(() => []),
-        api.getDeliverySettings().catch(() => null),
-        api.getDeliverySlots().catch(() => []),
-        api.getPlatformSettings().catch(() => null)
+      const [catsRes, prodsRes, delivRes, slotsRes, platRes] = await Promise.allSettled([
+        api.getCategories(),
+        api.getProducts(),
+        api.getDeliverySettings(),
+        api.getDeliverySlots(),
+        api.getPlatformSettings()
       ]);
-      if (cats && cats.length > 0) setCategories(cats);
-      if (prods && prods.length > 0) setProducts(prods);
-      if (delivSettings) setDeliverySettings(delivSettings);
-      if (Array.isArray(slotsRes)) setDeliverySlots(slotsRes);
-      if (platSettings) setPlatformSettings(platSettings);
 
-      if ((!cats || cats.length === 0) || (!prods || prods.length === 0)) {
-        setTimeout(async () => {
-          try {
-            const [retryCats, retryProds] = await Promise.all([api.getCategories(), api.getProducts()]);
-            if (retryCats && retryCats.length > 0) setCategories(retryCats);
-            if (retryProds && retryProds.length > 0) setProducts(retryProds);
-          } catch {
-            // ignore retry failure
-          }
-        }, 500);
+      let nextCats = catsRes.status === 'fulfilled' ? catsRes.value : null;
+      let nextProds = prodsRes.status === 'fulfilled' ? prodsRes.value : null;
+      let catsErr = catsRes.status === 'rejected' ? catsRes.reason : null;
+      let prodsErr = prodsRes.status === 'rejected' ? prodsRes.reason : null;
+
+      if (delivRes.status === 'fulfilled' && delivRes.value) setDeliverySettings(delivRes.value);
+      if (slotsRes.status === 'fulfilled' && Array.isArray(slotsRes.value)) setDeliverySlots(slotsRes.value);
+      if (platRes.status === 'fulfilled' && platRes.value) setPlatformSettings(platRes.value);
+
+      // Perform one resilient retry if categories or products failed (e.g., cold start)
+      if (catsRes.status === 'rejected' || prodsRes.status === 'rejected') {
+        await new Promise(resolve => setTimeout(resolve, 450));
+        const [retryCatsRes, retryProdsRes] = await Promise.allSettled([
+          catsRes.status === 'rejected' ? api.getCategories() : Promise.resolve(nextCats!),
+          prodsRes.status === 'rejected' ? api.getProducts() : Promise.resolve(nextProds!)
+        ]);
+
+        if (retryCatsRes.status === 'fulfilled') {
+          nextCats = retryCatsRes.value;
+          catsErr = null;
+        } else {
+          catsErr = retryCatsRes.reason;
+        }
+
+        if (retryProdsRes.status === 'fulfilled') {
+          nextProds = retryProdsRes.value;
+          prodsErr = null;
+        } else {
+          prodsErr = retryProdsRes.reason;
+        }
       }
-    } catch (e) {
+
+      if (Array.isArray(nextCats)) setCategories(nextCats);
+      if (Array.isArray(nextProds)) setProducts(nextProds);
+
+      if (prodsErr || catsErr) {
+        const errMsg =
+          (prodsErr instanceof Error ? prodsErr.message : '') ||
+          (catsErr instanceof Error ? catsErr.message : '') ||
+          'Unable to load S Kirana catalog from the server.';
+        setCatalogError(errMsg);
+      }
+    } catch (e: any) {
       console.error('Failed to load store catalog:', e);
+      setCatalogError(e?.message || 'Unable to load S Kirana catalog from the server.');
     } finally {
       setLoading(false);
     }
@@ -1231,8 +1260,13 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
   const filteredProducts = products
     .filter(product => {
-      if (selectedCategory !== 'all' && product.category_name !== selectedCategory && product.category_slug !== selectedCategory) {
-        return false;
+      if (selectedCategory !== 'all') {
+        const selectedTarget = selectedCategory.trim().toLowerCase();
+        const prodCatName = String(product.category_name || '').trim().toLowerCase();
+        const prodCatSlug = String(product.category_slug || '').trim().toLowerCase();
+        if (prodCatName !== selectedTarget && prodCatSlug !== selectedTarget) {
+          return false;
+        }
       }
       if (onlyInStock && (product.is_active === false || Number(product.stock) <= 0)) {
         return false;
@@ -1716,6 +1750,36 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
           <div className="py-20 text-center text-gray-500">
             <div className="w-8 h-8 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin mx-auto mb-3"></div>
             <p className="text-xs font-medium">Loading S Kirana catalog...</p>
+          </div>
+        ) : catalogError ? (
+          <div className="bg-red-50 rounded-3xl p-8 sm:p-10 text-center border border-red-200 shadow-xs max-w-md mx-auto my-8 space-y-3">
+            <AlertCircle className="w-11 h-11 text-red-500 mx-auto" />
+            <h4 className="font-extrabold text-red-900 text-sm">Unable to Load Store Catalog</h4>
+            <p className="text-xs text-red-700 leading-relaxed">{catalogError}</p>
+            <button
+              type="button"
+              onClick={loadCatalogData}
+              className="px-4 py-2 bg-red-600 hover:bg-red-700 text-white rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Loading Catalog</span>
+            </button>
+          </div>
+        ) : products.length === 0 ? (
+          <div className="bg-white rounded-3xl p-10 sm:p-12 text-center border border-gray-200 shadow-xs max-w-md mx-auto my-8 space-y-3">
+            <ShoppingBag className="w-12 h-12 text-gray-300 mx-auto" />
+            <h4 className="font-extrabold text-gray-900 text-sm">No Active Products Published</h4>
+            <p className="text-xs text-gray-500">
+              There are currently no active grocery products listed in S Kirana. Please refresh or check back shortly.
+            </p>
+            <button
+              type="button"
+              onClick={loadCatalogData}
+              className="px-4 py-2 bg-emerald-600 text-white rounded-xl text-xs font-bold hover:bg-emerald-700 cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Refresh Storefront</span>
+            </button>
           </div>
         ) : filteredProducts.length === 0 ? (
           <div className="bg-white rounded-3xl p-10 sm:p-12 text-center border border-gray-200 shadow-xs max-w-md mx-auto my-8 space-y-3">

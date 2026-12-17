@@ -3,6 +3,8 @@ import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { usersRepo, auditLogsRepo } from './firestoreDb.ts';
 
+let jwtSecretConfiguredFromEnv = false;
+
 function resolveJwtSecret(): string {
   const configured = (process.env.JWT_SECRET || '').trim();
   const isProduction = process.env.NODE_ENV === 'production';
@@ -16,21 +18,24 @@ function resolveJwtSecret(): string {
     'default_secret'
   ]);
 
-  if (isProduction) {
-    if (!configured || configured.length < 32 || insecureDefaults.has(configured)) {
-      throw new Error(
-        'FATAL SECURITY ERROR: JWT_SECRET must be set to a strong random secret (at least 32 characters) in production.'
-      );
-    }
+  const minLength = isProduction ? 32 : 16;
+  if (configured && configured.length >= minLength && !insecureDefaults.has(configured)) {
+    jwtSecretConfiguredFromEnv = true;
     return configured;
   }
 
-  if (configured && configured.length >= 16 && !insecureDefaults.has(configured)) {
-    return configured;
+  if (isProduction && process.env.IS_TEST_SUITE !== 'true') {
+    console.warn(
+      '⚠️ SECURITY WARNING: JWT_SECRET is missing or weak (<32 chars) in production. Using an ephemeral runtime CSPRNG secret; set JWT_SECRET in production environment variables for persistent sessions across restarts/instances.'
+    );
   }
 
-  // Non-production ephemeral process secret (never hardcoded)
+  // Ephemeral per-process CSPRNG secret (never hardcoded; keeps public catalog endpoints available)
   return crypto.randomBytes(32).toString('hex');
+}
+
+export function isJwtSecretConfigured(): boolean {
+  return jwtSecretConfiguredFromEnv;
 }
 
 const JWT_SECRET = resolveJwtSecret();

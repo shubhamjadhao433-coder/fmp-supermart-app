@@ -100,30 +100,21 @@ function getRequestExpectedOrigins(req: Request): string[] {
   const origins = new Set<string>(getConfiguredBaseOrigins());
   const directHost = String(req.headers.host || '').split(',')[0].trim();
   const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
-  const trustedProxyHost =
-    Boolean(process.env.VERCEL) &&
-    isValidHostnameHeader(forwardedHost) &&
-    (forwardedHost === directHost || forwardedHost.endsWith('.vercel.app'));
+  const candidateHosts = [directHost, forwardedHost].filter(h => isValidHostnameHeader(h));
 
-  const resolvedHost = trustedProxyHost
-    ? forwardedHost
-    : isValidHostnameHeader(directHost)
-    ? directHost
-    : '';
+  for (const resolvedHost of candidateHosts) {
+    const hostnameOnly = resolvedHost.split(':')[0].toLowerCase();
+    const isLocalHost = hostnameOnly === 'localhost' || hostnameOnly === '127.0.0.1';
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
+    const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
 
-  if (!resolvedHost) return Array.from(origins);
-
-  const hostnameOnly = resolvedHost.split(':')[0].toLowerCase();
-  const isLocalHost = hostnameOnly === 'localhost' || hostnameOnly === '127.0.0.1';
-  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim().toLowerCase();
-  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
-
-  if (IS_PRODUCTION && !isLocalHost) {
-    origins.add(`https://${resolvedHost}`);
-  } else {
-    origins.add(`${proto}://${resolvedHost}`);
-    origins.add(`https://${resolvedHost}`);
-    origins.add(`http://${resolvedHost}`);
+    if (IS_PRODUCTION && !isLocalHost) {
+      origins.add(`https://${resolvedHost}`);
+    } else {
+      origins.add(`${proto}://${resolvedHost}`);
+      origins.add(`https://${resolvedHost}`);
+      origins.add(`http://${resolvedHost}`);
+    }
   }
   return Array.from(origins);
 }
@@ -398,8 +389,11 @@ async function ensureDb() {
   await dbInitPromise;
 }
 
-// Ensure DB is ready on request
+// Ensure DB is ready on API and sitemap requests (avoids blocking static assets)
 app.use(async (req, res, next) => {
+  if (!req.path.startsWith('/api/') && req.path !== '/sitemap.xml') {
+    return next();
+  }
   try {
     await ensureDb();
   } catch (err: any) {
@@ -976,6 +970,7 @@ app.get('/api/categories', async (req: Request, res: Response) => {
     const list = await categoriesRepo.list();
     res.json(list);
   } catch (err: any) {
+    console.error('[GET /api/categories] Failed:', err?.message || err);
     res.status(500).json({ error: safeServerError(err) });
   }
 });
@@ -1338,6 +1333,7 @@ app.get('/api/products', async (req: Request, res: Response) => {
     });
     res.json(products);
   } catch (err: any) {
+    console.error('[GET /api/products] Failed:', err?.message || err);
     res.status(500).json({ error: safeServerError(err) });
   }
 });
