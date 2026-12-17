@@ -18,19 +18,49 @@ function getRouteFromHash(): 'customer' | 'admin' | 'rider' {
   return 'customer';
 }
 
+function sanitizeStoredCart(): CartItem[] {
+  try {
+    const saved = localStorage.getItem(CART_STORAGE_KEY) || localStorage.getItem(LEGACY_CART_STORAGE_KEY);
+    if (!saved) return [];
+    const parsed = JSON.parse(saved);
+    if (!Array.isArray(parsed)) {
+      localStorage.removeItem(CART_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_CART_STORAGE_KEY);
+      return [];
+    }
+    const validItems = parsed.filter((item): item is CartItem => {
+      if (!item || typeof item !== 'object') return false;
+      const product = (item as CartItem).product;
+      const qty = Number((item as CartItem).quantity);
+      if (!product || typeof product !== 'object') return false;
+      if (!Number.isFinite(Number(product.id)) || Number(product.id) <= 0) return false;
+      if (typeof product.name !== 'string' || !product.name.trim()) return false;
+      if (!Number.isFinite(Number(product.price))) return false;
+      if (!Number.isFinite(qty) || qty <= 0) return false;
+      return true;
+    });
+    if (validItems.length !== parsed.length) {
+      localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(validItems));
+      localStorage.removeItem(LEGACY_CART_STORAGE_KEY);
+    }
+    return validItems;
+  } catch {
+    try {
+      localStorage.removeItem(CART_STORAGE_KEY);
+      localStorage.removeItem(LEGACY_CART_STORAGE_KEY);
+    } catch {
+      // ignore storage cleanup errors
+    }
+    return [];
+  }
+}
+
 export default function App() {
   const [route, setRoute] = useState<'customer' | 'admin' | 'rider'>(getRouteFromHash());
   const [currentUser, setCurrentUser] = useState<User | null>(() => authStorage.getUser());
   const [authChecking, setAuthChecking] = useState<boolean>(() => !authStorage.hasActiveSession());
 
-  const [cart, setCart] = useState<CartItem[]>(() => {
-    try {
-      const saved = localStorage.getItem(CART_STORAGE_KEY) || localStorage.getItem(LEGACY_CART_STORAGE_KEY);
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [cart, setCart] = useState<CartItem[]>(() => sanitizeStoredCart());
 
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [authInitialMode, setAuthInitialMode] = useState<'login' | 'register'>('login');
@@ -90,14 +120,17 @@ export default function App() {
     }
   }, [cart]);
 
-  // Verify active session on startup/refresh
+  // Verify active session on startup/refresh without blocking the customer storefront
   useEffect(() => {
     let isMounted = true;
+    const fallbackTimer = setTimeout(() => {
+      if (isMounted) setAuthChecking(false);
+    }, 6000);
 
     const initAuth = async () => {
       try {
         const res = await api.getMe();
-        if (isMounted) {
+        if (isMounted && res?.user) {
           setCurrentUser(res.user);
           authStorage.setUser(res.user);
         }
@@ -123,6 +156,7 @@ export default function App() {
           }
         }
       } finally {
+        clearTimeout(fallbackTimer);
         if (isMounted) {
           setAuthChecking(false);
         }
@@ -133,6 +167,7 @@ export default function App() {
 
     return () => {
       isMounted = false;
+      clearTimeout(fallbackTimer);
     };
   }, []);
 
@@ -216,7 +251,7 @@ export default function App() {
     }
   };
 
-  if (authChecking) {
+  if (authChecking && route !== 'customer') {
     return (
       <div className="min-h-screen bg-gray-50 flex items-center justify-center">
         <div className="w-8 h-8 border-4 border-emerald-600 border-t-transparent rounded-full animate-spin"></div>

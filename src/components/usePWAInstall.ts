@@ -5,23 +5,44 @@ export interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
+function safeMatchMedia(query: string): MediaQueryList | null {
+  try {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return null;
+    }
+    return window.matchMedia(query) || null;
+  } catch {
+    return null;
+  }
+}
+
 function detectStandaloneMode(): boolean {
-  if (typeof window === 'undefined') return false;
-  return (
-    window.matchMedia('(display-mode: standalone)').matches ||
-    window.matchMedia('(display-mode: minimal-ui)').matches ||
-    (window.navigator as unknown as { standalone?: boolean }).standalone === true ||
-    document.referrer.includes('android-app://')
-  );
+  try {
+    if (typeof window === 'undefined') return false;
+    const mqStandalone = safeMatchMedia('(display-mode: standalone)');
+    const mqMinimal = safeMatchMedia('(display-mode: minimal-ui)');
+    return (
+      Boolean(mqStandalone && mqStandalone.matches) ||
+      Boolean(mqMinimal && mqMinimal.matches) ||
+      (window.navigator as unknown as { standalone?: boolean })?.standalone === true ||
+      (typeof document !== 'undefined' && typeof document.referrer === 'string' && document.referrer.includes('android-app://'))
+    );
+  } catch {
+    return false;
+  }
 }
 
 function detectIOSDevice(): boolean {
-  if (typeof window === 'undefined') return false;
-  const ua = window.navigator.userAgent.toLowerCase();
-  return (
-    /iphone|ipad|ipod/.test(ua) ||
-    (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1)
-  );
+  try {
+    if (typeof window === 'undefined' || !window.navigator) return false;
+    const ua = String(window.navigator.userAgent || '').toLowerCase();
+    return (
+      /iphone|ipad|ipod/.test(ua) ||
+      (window.navigator.platform === 'MacIntel' && Number(window.navigator.maxTouchPoints || 0) > 1)
+    );
+  } catch {
+    return false;
+  }
 }
 
 // Module-level store so early beforeinstallprompt events (before React mounts) are never lost
@@ -39,31 +60,39 @@ function attachGlobalPWAListeners() {
   if (typeof window === 'undefined' || globalListenersAttached) return;
   globalListenersAttached = true;
 
-  installedStore = detectStandaloneMode();
-
-  window.addEventListener('beforeinstallprompt', (e: Event) => {
-    e.preventDefault();
-    deferredPromptStore = e as BeforeInstallPromptEvent;
+  try {
     installedStore = detectStandaloneMode();
-    notifyListeners();
-  });
 
-  window.addEventListener('appinstalled', () => {
-    installedStore = true;
-    deferredPromptStore = null;
-    notifyListeners();
-  });
+    window.addEventListener('beforeinstallprompt', (e: Event) => {
+      e.preventDefault();
+      deferredPromptStore = e as BeforeInstallPromptEvent;
+      installedStore = detectStandaloneMode();
+      notifyListeners();
+    });
 
-  const mediaQuery = window.matchMedia('(display-mode: standalone)');
-  const onDisplayModeChange = (e: MediaQueryListEvent) => {
-    if (e.matches) {
+    window.addEventListener('appinstalled', () => {
       installedStore = true;
       deferredPromptStore = null;
       notifyListeners();
+    });
+
+    const mediaQuery = safeMatchMedia('(display-mode: standalone)');
+    if (mediaQuery) {
+      const onDisplayModeChange = (e: MediaQueryListEvent) => {
+        if (e.matches) {
+          installedStore = true;
+          deferredPromptStore = null;
+          notifyListeners();
+        }
+      };
+      if (typeof mediaQuery.addEventListener === 'function') {
+        mediaQuery.addEventListener('change', onDisplayModeChange);
+      } else if (typeof (mediaQuery as unknown as { addListener?: (fn: (e: MediaQueryListEvent) => void) => void }).addListener === 'function') {
+        (mediaQuery as unknown as { addListener: (fn: (e: MediaQueryListEvent) => void) => void }).addListener(onDisplayModeChange);
+      }
     }
-  };
-  if (typeof mediaQuery.addEventListener === 'function') {
-    mediaQuery.addEventListener('change', onDisplayModeChange);
+  } catch {
+    // Ignore restricted WebView environments where matchMedia/PWA events are unavailable
   }
 }
 

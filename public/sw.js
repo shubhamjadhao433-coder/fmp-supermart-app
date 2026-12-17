@@ -1,5 +1,5 @@
 // Service Worker for S Kirana PWA
-const CACHE_NAME = 's-kirana-v2';
+const CACHE_NAME = 's-kirana-v3';
 const PRECACHE_ASSETS = [
   '/',
   '/index.html',

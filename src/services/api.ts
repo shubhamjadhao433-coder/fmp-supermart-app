@@ -48,13 +48,39 @@ function purgeLegacyStoredTokens(): void {
 
 purgeLegacyStoredTokens();
 
-function sanitizeCachedUser(user: User): User {
+function normalizeCachedUser(raw: unknown): User | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const candidate = raw as Record<string, unknown>;
+  const id = Number(candidate.id);
+  const role = candidate.role;
+  if (!Number.isFinite(id) || id <= 0) return null;
+  if (role !== 'customer' && role !== 'admin' && role !== 'rider') return null;
+
+  const cleanName =
+    typeof candidate.name === 'string' && candidate.name.trim()
+      ? candidate.name.trim()
+      : role === 'admin'
+      ? 'Store Admin'
+      : role === 'rider'
+      ? 'Delivery Partner'
+      : 'Customer';
+
   return {
-    id: user.id,
-    phone: user.phone,
-    name: user.name,
-    role: user.role,
-    is_active: user.is_active
+    id,
+    phone: typeof candidate.phone === 'string' ? candidate.phone : '',
+    name: cleanName,
+    role,
+    is_active: candidate.is_active !== false
+  };
+}
+
+function sanitizeCachedUser(user: User): User {
+  return normalizeCachedUser(user) || {
+    id: Number(user.id) || 0,
+    phone: typeof user.phone === 'string' ? user.phone : '',
+    name: typeof user.name === 'string' && user.name.trim() ? user.name.trim() : 'Customer',
+    role: user.role === 'admin' || user.role === 'rider' ? user.role : 'customer',
+    is_active: user.is_active !== false
   };
 }
 
@@ -82,20 +108,36 @@ export const authStorage = {
         localStorage.getItem(LEGACY_USER_KEY) ||
         sessionStorage.getItem(LEGACY_USER_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw);
-        inMemoryUser = parsed;
-        return parsed;
+        const parsed = normalizeCachedUser(JSON.parse(raw));
+        if (parsed) {
+          inMemoryUser = parsed;
+          return parsed;
+        }
+        // Self-heal corrupted or incomplete cached user payload
+        localStorage.removeItem(USER_KEY);
+        sessionStorage.removeItem(USER_KEY);
+        localStorage.removeItem(LEGACY_USER_KEY);
+        sessionStorage.removeItem(LEGACY_USER_KEY);
       }
     } catch {
       // JSON parse error or storage restricted
+      try {
+        localStorage.removeItem(USER_KEY);
+        sessionStorage.removeItem(USER_KEY);
+        localStorage.removeItem(LEGACY_USER_KEY);
+        sessionStorage.removeItem(LEGACY_USER_KEY);
+      } catch {
+        // ignore cleanup error
+      }
     }
     return inMemoryUser;
   },
 
   setUser: (user: User): void => {
-    inMemoryUser = user;
+    const clean = sanitizeCachedUser(user);
+    inMemoryUser = clean;
     try {
-      const raw = JSON.stringify(sanitizeCachedUser(user));
+      const raw = JSON.stringify(clean);
       localStorage.setItem(USER_KEY, raw);
       sessionStorage.setItem(USER_KEY, raw);
       localStorage.removeItem(LEGACY_USER_KEY);
@@ -127,9 +169,10 @@ export const authStorage = {
   }
 };
 
-async function fetchWithAuth(url: string, options: RequestInit = {}) {
+async function fetchWithAuth(url: string, options: RequestInit & { timeoutMs?: number } = {}) {
   const token = authStorage.getToken();
   const headers = new Headers(options.headers || {});
+  const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : 20000;
 
   if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
@@ -139,11 +182,29 @@ async function fetchWithAuth(url: string, options: RequestInit = {}) {
     headers.set('Authorization', `Bearer ${token}`);
   }
 
-  const response = await fetch(url, {
-    ...options,
-    credentials: 'include',
-    headers
-  });
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  if (controller && !options.signal) {
+    timer = setTimeout(() => controller.abort(), timeoutMs);
+  }
+
+  let response: Response;
+  try {
+    const { timeoutMs: _ignoredTimeout, ...fetchOptions } = options;
+    response = await fetch(url, {
+      ...fetchOptions,
+      signal: options.signal || controller?.signal,
+      credentials: 'include',
+      headers
+    });
+  } catch (err: any) {
+    if (err?.name === 'AbortError') {
+      throw new Error('Server request timed out. Please check your connection and try again.');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 
   if (response.status === 204) {
     return null;

@@ -419,8 +419,12 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     setTimeout(() => setCartNotice(null), 3500);
   };
 
+  const safeCart = Array.isArray(cart)
+    ? cart.filter((item): item is CartItem => Boolean(item && item.product && item.product.id))
+    : [];
+
   // Resolve local preview fallback while backend quote loads
-  const localResolvedItems = cart.map(item =>
+  const localResolvedItems = safeCart.map(item =>
     resolveProductQuantityPricing(item.product, item.quantity)
   );
   const cartQuoteMap: Record<number, CartQuoteItem> = {};
@@ -620,10 +624,13 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
         api.getMyComplaints().catch(() => []),
         api.getAddresses().catch(() => [])
       ]);
-      setFavorites(favs);
-      setFavoriteIds(new Set(favs.map((f: Product) => f.id)));
-      setNotifications(notifs);
-      setOrders(ords);
+      const safeFavs = Array.isArray(favs) ? favs : [];
+      const safeNotifs = Array.isArray(notifs) ? notifs : [];
+      const safeOrders = Array.isArray(ords) ? ords : [];
+      setFavorites(safeFavs);
+      setFavoriteIds(new Set(safeFavs.map((f: Product) => f.id)));
+      setNotifications(safeNotifs);
+      setOrders(safeOrders);
       if (Array.isArray(myComplaints)) setComplaints(myComplaints);
       if (Array.isArray(addrs)) setSavedAddresses(addrs);
     } catch (e) {
@@ -806,7 +813,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   }, [cart.length, isCartOpen, customerLat, customerLng, hasUserMovedPin]);
 
   // Authoritative Backend Cart Pricing Calculation (Quantity Slabs + Stock Validation)
-  const cartSignature = cart.map(i => `${i.product.id}:${i.quantity}`).join('|');
+  const cartSignature = safeCart.map(i => `${i.product.id}:${i.quantity}`).join('|');
   useEffect(() => {
     setCheckoutIdempotencyKey(makeOrderIdempotencyKey());
     if (cart.length === 0) {
@@ -1465,10 +1472,10 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                   className="hidden sm:flex items-center gap-1.5 p-1.5 pl-2.5 rounded-2xl bg-gray-100 hover:bg-gray-200 transition cursor-pointer text-xs shrink-0"
                 >
                   <div className="w-7 h-7 rounded-xl bg-emerald-100 text-emerald-800 font-bold flex items-center justify-center">
-                    {currentUser.name.charAt(0)}
+                    {(currentUser.name || 'U').charAt(0)}
                   </div>
                   <span className="hidden md:inline font-semibold text-gray-800 max-w-[90px] truncate">
-                    {currentUser.name.split(' ')[0]}
+                    {(currentUser.name || 'User').split(' ')[0]}
                   </span>
                   <ChevronDown className="w-3.5 h-3.5 text-gray-500" />
                 </button>
@@ -2205,7 +2212,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
             <div className="p-4 bg-emerald-50 rounded-2xl flex items-center gap-3">
               <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white font-black text-lg flex items-center justify-center shrink-0">
-                {currentUser.name.charAt(0)}
+                {(currentUser.name || 'U').charAt(0)}
               </div>
               <div className="min-w-0">
                 <div className="font-extrabold text-gray-900 truncate">{currentUser.name}</div>

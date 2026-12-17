@@ -3,30 +3,38 @@
   <head>
     <meta name="google-site-verification" content="TTeS6U9H97oD7DGABZWd95FyJbDPmHX-808pr4lIspQ" />
     <script>
-      // Suppress Vite HMR WebSocket disconnection errors in container preview proxy
+      // Suppress Vite HMR WebSocket disconnection errors strictly in local/preview dev environments
       (function() {
-        if (typeof window !== 'undefined') {
-          // 1. Filter out console.error for WebSocket HMR closures
-          const origConsoleError = console.error;
+        try {
+          if (typeof window === 'undefined') return;
+          var host = String((window.location && window.location.hostname) || '');
+          var isDevPreview =
+            host === 'localhost' ||
+            host === '127.0.0.1' ||
+            host.indexOf('aistudio') !== -1 ||
+            host.indexOf('.run.app') !== -1;
+
+          if (!isDevPreview) return;
+
+          var origConsoleError = console.error;
           console.error = function() {
-            for (let i = 0; i < arguments.length; i++) {
-              const arg = arguments[i];
-              const str = String(arg && (arg.message || arg.stack || arg));
-              if (str.includes('WebSocket closed without opened') || str.includes('@vite/client') || str.includes('vite-hmr')) {
+            for (var i = 0; i < arguments.length; i++) {
+              var arg = arguments[i];
+              var str = String(arg && (arg.message || arg.stack || arg));
+              if (str.indexOf('WebSocket closed without opened') !== -1 || str.indexOf('@vite/client') !== -1 || str.indexOf('vite-hmr') !== -1) {
                 return;
               }
             }
             return origConsoleError.apply(console, arguments);
           };
 
-          // 2. Global error event suppression (strictly Vite HMR only)
           window.addEventListener('error', function(e) {
-            const msg = String(e && (e.message || (e.error && e.error.message) || ''));
-            const file = String(e && e.filename || '');
+            var msg = String(e && (e.message || (e.error && e.error.message) || ''));
+            var file = String((e && e.filename) || '');
             if (
-              (msg.includes('WebSocket') && (msg.includes('vite') || msg.includes('hmr'))) ||
-              file.includes('@vite/client') ||
-              file.includes('vite-hmr')
+              (msg.indexOf('WebSocket') !== -1 && (msg.indexOf('vite') !== -1 || msg.indexOf('hmr') !== -1)) ||
+              file.indexOf('@vite/client') !== -1 ||
+              file.indexOf('vite-hmr') !== -1
             ) {
               e.stopImmediatePropagation();
               e.preventDefault();
@@ -34,28 +42,26 @@
             }
           }, true);
 
-          // 3. Unhandled rejection suppression (strictly Vite HMR only)
           window.addEventListener('unhandledrejection', function(e) {
-            const reasonStr = String(e && (e.reason && (e.reason.message || e.reason.stack) || e.reason || ''));
+            var reasonStr = String(e && ((e.reason && (e.reason.message || e.reason.stack)) || e.reason || ''));
             if (
-              (reasonStr.includes('WebSocket') && (reasonStr.includes('vite') || reasonStr.includes('hmr'))) ||
-              reasonStr.includes('@vite/client') ||
-              reasonStr.includes('vite-hmr')
+              (reasonStr.indexOf('WebSocket') !== -1 && (reasonStr.indexOf('vite') !== -1 || reasonStr.indexOf('hmr') !== -1)) ||
+              reasonStr.indexOf('@vite/client') !== -1 ||
+              reasonStr.indexOf('vite-hmr') !== -1
             ) {
               e.stopImmediatePropagation();
               e.preventDefault();
             }
           }, true);
 
-          // 4. Provide harmless no-op WebSocket for Vite HMR client to prevent error emission
           if (window.WebSocket) {
-            const RealWS = window.WebSocket;
+            var RealWS = window.WebSocket;
             window.WebSocket = function(url, protocols) {
-              const isHmr = protocols === 'vite-hmr' || (typeof url === 'string' && (url.includes('vite-hmr') || url.includes('/@vite/client')));
+              var isHmr = protocols === 'vite-hmr' || (typeof url === 'string' && (url.indexOf('vite-hmr') !== -1 || url.indexOf('/@vite/client') !== -1));
               if (isHmr) {
-                const noop = function() {};
-                const emitter = {
-                  readyState: 1, // OPEN
+                var noop = function() {};
+                return {
+                  readyState: 1,
                   send: noop,
                   close: noop,
                   addEventListener: function(event, handler) {
@@ -68,7 +74,6 @@
                   onerror: null,
                   onmessage: null
                 };
-                return emitter;
               }
               return new RealWS(url, protocols);
             };
@@ -78,7 +83,7 @@
             window.WebSocket.CLOSING = RealWS.CLOSING;
             window.WebSocket.CLOSED = RealWS.CLOSED;
           }
-        }
+        } catch (_) {}
       })();
     </script>
     <meta charset="UTF-8" />
@@ -136,8 +141,78 @@
     </script>
   </head>
   <body class="bg-gray-50 text-gray-900 antialiased selection:bg-emerald-500 selection:text-white">
-    <div id="root"></div>
+    <div id="root">
+      <div style="min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;font-family:system-ui,-apple-system,sans-serif;background:#f9fafb;color:#111827;text-align:center;">
+        <div style="width:48px;height:48px;border-radius:14px;background:#059669;color:#ffffff;display:flex;align-items:center;justify-content:center;font-weight:900;font-size:20px;margin-bottom:14px;">S</div>
+        <div style="font-weight:800;font-size:16px;margin-bottom:6px;">Loading S Kirana...</div>
+        <div id="skirana-boot-msg" style="font-size:12px;color:#6b7280;max-width:300px;line-height:1.5;">Preparing fresh groceries and daily essentials.</div>
+        <button id="skirana-boot-recover" type="button" style="display:none;margin-top:16px;padding:10px 18px;border-radius:12px;border:none;background:#059669;color:#ffffff;font-weight:700;font-size:12px;cursor:pointer;">Reset Cache &amp; Reload</button>
+      </div>
+    </div>
+    <noscript>
+      <div style="padding:24px;text-align:center;font-family:system-ui,sans-serif;">
+        <strong>JavaScript Required:</strong> Please enable JavaScript in your mobile browser to shop on S Kirana.
+      </div>
+    </noscript>
+    <script>
+      (function() {
+        function clearAndReload() {
+          try {
+            var keys = ['skirana_cart','fmp_supermart_cart','s_kirana_user','fmp_supermart_user','s_kirana_customer_location','fmp_customer_location'];
+            for (var i = 0; i < keys.length; i++) {
+              try { localStorage.removeItem(keys[i]); sessionStorage.removeItem(keys[i]); } catch (_) {}
+            }
+            if (navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+              navigator.serviceWorker.getRegistrations().then(function(regs) {
+                return Promise.all(regs.map(function(r) { return r.unregister(); }));
+              }).then(function() {
+                if (window.caches && window.caches.keys) {
+                  return window.caches.keys().then(function(names) {
+                    return Promise.all(names.map(function(n) { return window.caches.delete(n); }));
+                  });
+                }
+              }).finally(function() { window.location.reload(); });
+              return;
+            }
+          } catch (_) {}
+          window.location.reload();
+        }
+
+        function showRecovery(reason) {
+          if (window.__SKIRANA_MOUNTED__) return;
+          var msg = document.getElementById('skirana-boot-msg');
+          var btn = document.getElementById('skirana-boot-recover');
+          if (msg && reason) msg.textContent = reason;
+          if (btn) {
+            btn.style.display = 'inline-block';
+            btn.onclick = clearAndReload;
+          }
+        }
+
+        window.addEventListener('error', function(e) {
+          if (window.__SKIRANA_MOUNTED__) return;
+          var target = e && e.target;
+          if (target && target.tagName === 'SCRIPT') {
+            try {
+              if (!sessionStorage.getItem('skirana_boot_recover_once')) {
+                sessionStorage.setItem('skirana_boot_recover_once', '1');
+                clearAndReload();
+                return;
+              }
+            } catch (_) {}
+            showRecovery('A cached app script could not load. Tap below to refresh.');
+          } else if (e && e.message) {
+            showRecovery('Unable to start S Kirana cleanly (' + e.message + '). Tap below to reset cache.');
+          }
+        }, true);
+
+        setTimeout(function() {
+          if (!window.__SKIRANA_MOUNTED__) {
+            showRecovery('Still loading? A cached mobile service worker or slow connection may be delaying startup.');
+          }
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
-

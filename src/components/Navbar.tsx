@@ -254,10 +254,10 @@ export const Navbar: React.FC<NavbarProps> = ({
                         : 'bg-emerald-100 text-emerald-800'
                     }`}
                   >
-                    {currentUser.name.charAt(0)}
+                    {(currentUser.name || 'U').charAt(0)}
                   </div>
                   <span className="hidden lg:inline text-xs font-semibold text-gray-800 max-w-[120px] truncate">
-                    {currentUser.name.split(' ')[0]}
+                    {(currentUser.name || 'User').split(' ')[0]}
                   </span>
                   <ChevronDown className="w-3.5 h-3.5 text-gray-500" />
                 </button>
