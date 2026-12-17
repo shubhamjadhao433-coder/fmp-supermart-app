@@ -6,7 +6,9 @@ import { api } from '../services/api.ts';
 import { OsmLocationSuggestion } from '../types.ts';
 import { isValidCoordClient, formatDistanceLabel } from '../shared/locationFormat.ts';
 
-interface OsmMapPickerChangeMeta {
+export interface OsmMapPickerChangeMeta {
+  house_number?: string;
+  street?: string;
   landmark?: string;
   locality?: string;
   village?: string;
@@ -14,8 +16,12 @@ interface OsmMapPickerChangeMeta {
   district?: string;
   state?: string;
   postcode?: string;
+  country?: string;
+  formatted_address?: string;
   accuracyMeters?: number;
   source?: 'search' | 'pin' | 'gps';
+  reversePending?: boolean;
+  reverseFailed?: boolean;
 }
 
 interface OsmMapPickerProps {
@@ -172,12 +178,15 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
     fallbackAddress?: string,
     fallbackLandmark?: string,
     fallbackPlaceMeta?: {
+      house_number?: string;
+      street?: string;
       locality?: string;
       village?: string;
       city?: string;
       district?: string;
       state?: string;
       postcode?: string;
+      country?: string;
     },
     accuracyMeters?: number
   ) => {
@@ -195,6 +204,8 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
 
     // Notify parent immediately so coordinates update & store distance / delivery fee sync right away
     onChangeRef.current(cleanLat, cleanLng, fallbackAddress, {
+      house_number: fallbackPlaceMeta?.house_number,
+      street: fallbackPlaceMeta?.street,
       landmark: fallbackLandmark,
       locality: fallbackPlaceMeta?.locality,
       village: fallbackPlaceMeta?.village,
@@ -202,16 +213,19 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
       district: fallbackPlaceMeta?.district,
       state: fallbackPlaceMeta?.state,
       postcode: fallbackPlaceMeta?.postcode,
+      country: fallbackPlaceMeta?.country,
+      formatted_address: fallbackAddress,
       accuracyMeters,
-      source
+      source,
+      reversePending: true
     });
 
     const seq = ++reverseSeqRef.current;
     setReversingAddress(true);
     setStatusNote(
       source === 'gps'
-        ? `GPS locked (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}) • Fetching street address...`
-        : 'Fetching address details for selected pin...'
+        ? `GPS locked (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}) • Fetching complete street address...`
+        : 'Fetching complete address details for selected pin...'
     );
 
     const isApproximateGps = source === 'gps' && typeof accuracyMeters === 'number' && accuracyMeters > 1500;
@@ -220,60 +234,91 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
       const rev = await api.reverseGeocodeLocation(cleanLat, cleanLng);
       if (seq !== reverseSeqRef.current) return;
 
+      const lookupFailed = Boolean(rev?.network_error || rev?.source === 'coordinates');
       const revAddress = (rev?.formatted_address || rev?.display_name || '').trim();
       const revLandmark = (rev?.landmark || '').trim();
+      const preferFallback = source === 'search';
+
+      const pickField = (fallbackVal?: string, revVal?: string): string | undefined => {
+        const primary = preferFallback ? fallbackVal : revVal;
+        const secondary = preferFallback ? revVal : fallbackVal;
+        const chosen = (primary || secondary || '').trim();
+        return chosen || undefined;
+      };
 
       const finalAddress =
         fallbackAddress && (!revAddress || isGenericTownAddress(revAddress) || fallbackAddress.length > revAddress.length)
           ? fallbackAddress
-          : revAddress || fallbackAddress || `${cleanLat.toFixed(5)}, ${cleanLng.toFixed(5)}, India`;
+          : revAddress || fallbackAddress || undefined;
 
-      const finalLandmark = (fallbackLandmark || revLandmark || '').trim() || undefined;
-      const preferFallback = source === 'search';
+      const finalLandmark = pickField(fallbackLandmark, revLandmark);
 
       onChangeRef.current(cleanLat, cleanLng, finalAddress, {
+        house_number: pickField(fallbackPlaceMeta?.house_number, rev?.house_number),
+        street: pickField(fallbackPlaceMeta?.street, rev?.street),
         landmark: finalLandmark,
-        locality: ((preferFallback ? fallbackPlaceMeta?.locality : rev?.locality) || (preferFallback ? rev?.locality : fallbackPlaceMeta?.locality) || '').trim() || undefined,
-        village: ((preferFallback ? fallbackPlaceMeta?.village : rev?.village) || (preferFallback ? rev?.village : fallbackPlaceMeta?.village) || '').trim() || undefined,
-        city: ((preferFallback ? fallbackPlaceMeta?.city : rev?.city) || (preferFallback ? rev?.city : fallbackPlaceMeta?.city) || '').trim() || undefined,
-        district: ((preferFallback ? fallbackPlaceMeta?.district : rev?.district) || (preferFallback ? rev?.district : fallbackPlaceMeta?.district) || '').trim() || undefined,
-        state: ((preferFallback ? fallbackPlaceMeta?.state : rev?.state) || (preferFallback ? rev?.state : fallbackPlaceMeta?.state) || '').trim() || undefined,
-        postcode: ((preferFallback ? fallbackPlaceMeta?.postcode : rev?.postcode) || (preferFallback ? rev?.postcode : fallbackPlaceMeta?.postcode) || '').trim() || undefined,
+        locality: pickField(fallbackPlaceMeta?.locality, rev?.locality),
+        village: pickField(fallbackPlaceMeta?.village, rev?.village),
+        city: pickField(fallbackPlaceMeta?.city, rev?.city),
+        district: pickField(fallbackPlaceMeta?.district, rev?.district),
+        state: pickField(fallbackPlaceMeta?.state, rev?.state),
+        postcode: pickField(fallbackPlaceMeta?.postcode, rev?.postcode),
+        country: pickField(fallbackPlaceMeta?.country, rev?.country),
+        formatted_address: finalAddress,
         accuracyMeters,
-        source
+        source,
+        reversePending: false,
+        reverseFailed: lookupFailed && !fallbackAddress
       });
 
-      const shortSummary = finalAddress.split(',').slice(0, 2).join(', ');
-      if (rev?.network_error) {
+      const shortSummary = finalAddress ? finalAddress.split(',').slice(0, 2).join(', ') : '';
+      if (lookupFailed && !fallbackAddress) {
         setStatusNote(
           source === 'gps' && isApproximateGps && accuracyMeters
-            ? `Approximate GPS pinned (±${(accuracyMeters / 1000).toFixed(1)} km); geocoder unreachable right now.`
-            : 'Pinned coordinates saved (address lookup unreachable right now — enter address manually if needed).'
+            ? `Approximate GPS pinned (±${(accuracyMeters / 1000).toFixed(1)} km), but address lookup failed — please enter your address manually below.`
+            : 'GPS coordinates pinned, but automatic address lookup failed — please enter your address manually below.'
         );
       } else if (source === 'gps') {
         if (isApproximateGps && accuracyMeters) {
           setStatusNote(
-            `Approximate GPS (±${(accuracyMeters / 1000).toFixed(1)} km): ${shortSummary} — verify street or drag pin.`
+            `Approximate GPS (±${(accuracyMeters / 1000).toFixed(1)} km)${shortSummary ? `: ${shortSummary}` : ''} — verify fields or drag pin.`
           );
         } else if (typeof accuracyMeters === 'number') {
-          setStatusNote(`GPS Location Pinned (±${Math.round(accuracyMeters)} m): ${shortSummary}`);
+          setStatusNote(`GPS Location Pinned (±${Math.round(accuracyMeters)} m)${shortSummary ? `: ${shortSummary}` : ''}`);
         } else {
-          setStatusNote(`GPS Location Pinned: ${shortSummary}`);
+          setStatusNote(`GPS Location Pinned${shortSummary ? `: ${shortSummary}` : ''}`);
         }
       } else {
-        setStatusNote(`Pinned: ${shortSummary}`);
+        setStatusNote(shortSummary ? `Pinned: ${shortSummary}` : `Pinned (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)})`);
       }
     } catch {
       if (seq !== reverseSeqRef.current) return;
+      onChangeRef.current(cleanLat, cleanLng, fallbackAddress, {
+        house_number: fallbackPlaceMeta?.house_number,
+        street: fallbackPlaceMeta?.street,
+        landmark: fallbackLandmark,
+        locality: fallbackPlaceMeta?.locality,
+        village: fallbackPlaceMeta?.village,
+        city: fallbackPlaceMeta?.city,
+        district: fallbackPlaceMeta?.district,
+        state: fallbackPlaceMeta?.state,
+        postcode: fallbackPlaceMeta?.postcode,
+        country: fallbackPlaceMeta?.country,
+        formatted_address: fallbackAddress,
+        accuracyMeters,
+        source,
+        reversePending: false,
+        reverseFailed: !fallbackAddress
+      });
       if (isApproximateGps && accuracyMeters) {
         setStatusNote(
-          `Approximate GPS (±${(accuracyMeters / 1000).toFixed(1)} km) at ${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)} — verify or drag pin.`
+          `Approximate GPS (±${(accuracyMeters / 1000).toFixed(1)} km) pinned — address lookup failed, enter details manually below.`
         );
       } else {
         setStatusNote(
           fallbackAddress
             ? `Pinned: ${fallbackAddress.split(',').slice(0, 2).join(', ')}`
-            : `Pinned coordinates (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)})`
+            : `Coordinates pinned (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}), address lookup unavailable — enter address manually below.`
         );
       }
     } finally {
@@ -563,14 +608,17 @@ export const OsmMapPicker: React.FC<OsmMapPickerProps> = ({
       item.lng,
       'search',
       item.display_name,
-      item.landmark || item.title,
+      item.landmark || '',
       {
+        house_number: item.house_number,
+        street: item.street,
         locality: item.locality,
         village: item.village,
         city: item.city,
         district: item.district,
         state: item.state,
-        postcode: item.postcode
+        postcode: item.postcode,
+        country: item.country
       }
     );
   };

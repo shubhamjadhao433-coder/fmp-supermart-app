@@ -23,7 +23,8 @@ import {
   RiderUser,
   RiderSummary,
   CodPendingRider,
-  CodReconciliation
+  CodReconciliation,
+  StructuredAddressDetails
 } from '../types.ts';
 
 const LEGACY_TOKEN_KEY = 'fmp_supermart_token';
@@ -294,6 +295,9 @@ export const api = {
     email?: string;
     city?: string;
     pincode?: string;
+    address_details?: StructuredAddressDetails | null;
+    lat?: number | null;
+    lng?: number | null;
   }): Promise<{ message: string; user: User }> => {
     const data = await fetchWithAuth('/api/auth/profile', { method: 'PUT', body: JSON.stringify(payload) });
     if (data?.user) {
@@ -412,6 +416,7 @@ export const api = {
     address: string;
     landmark?: string;
     pincode?: string;
+    address_details?: StructuredAddressDetails | null;
     lat?: number | null;
     lng?: number | null;
     is_default?: boolean;
@@ -431,6 +436,7 @@ export const api = {
     delivery_address?: string;
     landmark?: string;
     pincode?: string;
+    address_details?: StructuredAddressDetails | null;
     delivery_type?: 'immediate' | 'scheduled';
     scheduled_date?: string;
     time_slot?: string;

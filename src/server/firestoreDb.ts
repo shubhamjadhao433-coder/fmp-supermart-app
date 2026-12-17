@@ -122,6 +122,19 @@ function withDocId<T extends Record<string, any>>(d: { id: string; data: () => a
 // ----------------------------------------------------
 // USERS REPOSITORY
 // ----------------------------------------------------
+export interface StructuredAddressDoc {
+  house_number?: string;
+  street?: string;
+  locality?: string;
+  landmark?: string;
+  village?: string;
+  city?: string;
+  district?: string;
+  state?: string;
+  pincode?: string;
+  country?: string;
+}
+
 export interface UserDoc {
   id: number;
   phone: string;
@@ -133,6 +146,9 @@ export interface UserDoc {
   landmark: string | null;
   city: string;
   pincode: string;
+  address_details?: StructuredAddressDoc | null;
+  lat?: number | null;
+  lng?: number | null;
   is_active: boolean;
   password_changed_at?: string | null;
   token_version?: number;
@@ -820,6 +836,7 @@ export interface OrderDoc {
   delivery_address: string;
   landmark: string;
   pincode: string;
+  address_details?: StructuredAddressDoc | null;
   subtotal: number;
   regular_subtotal?: number;
   total_savings?: number;
@@ -891,6 +908,7 @@ export const ordersRepo = {
       address: string;
       landmark: string;
       pincode: string;
+      addressDetails?: StructuredAddressDoc | null;
       deliveryType: string;
       scheduledDate: string;
       timeSlot: string;
@@ -1102,6 +1120,7 @@ export const ordersRepo = {
         delivery_address: orderPayload.address,
         landmark: orderPayload.landmark,
         pincode: orderPayload.pincode,
+        address_details: orderPayload.addressDetails || null,
         subtotal,
         regular_subtotal: regularSubtotal,
         total_savings: totalSavings,
@@ -2741,6 +2760,7 @@ export interface SavedAddressDoc {
   address: string;
   landmark?: string;
   pincode?: string;
+  address_details?: StructuredAddressDoc | null;
   lat?: number | null;
   lng?: number | null;
   is_default: boolean;

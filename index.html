@@ -211,6 +211,18 @@
             showRecovery('Still loading? A cached mobile service worker or slow connection may be delaying startup.');
           }
         }, 12000);
+
+        window.addEventListener('beforeinstallprompt', function(e) {
+          e.preventDefault();
+          window.__SKIRANA_DEFERRED_INSTALL_PROMPT__ = e;
+          window.dispatchEvent(new CustomEvent('skirana:beforeinstallprompt'));
+        });
+
+        window.addEventListener('appinstalled', function() {
+          window.__SKIRANA_DEFERRED_INSTALL_PROMPT__ = null;
+          window.__SKIRANA_APP_INSTALLED__ = true;
+          window.dispatchEvent(new CustomEvent('skirana:appinstalled'));
+        });
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

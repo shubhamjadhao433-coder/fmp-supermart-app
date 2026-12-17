@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
-import { usersRepo, auditLogsRepo } from './firestoreDb.ts';
+import { usersRepo, auditLogsRepo, StructuredAddressDoc } from './firestoreDb.ts';
 
 let jwtSecretConfiguredFromEnv = false;
 
@@ -47,7 +47,11 @@ export interface AuthUser {
   role: 'customer' | 'admin' | 'rider';
   address?: string;
   landmark?: string;
+  city?: string;
   pincode?: string;
+  address_details?: StructuredAddressDoc | null;
+  lat?: number | null;
+  lng?: number | null;
   is_active?: boolean;
   token_version?: number;
 }
@@ -152,7 +156,11 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
       role: user.role as AuthUser['role'],
       address: user.address || undefined,
       landmark: user.landmark || undefined,
+      city: user.city || undefined,
       pincode: user.pincode,
+      address_details: user.address_details || null,
+      lat: typeof user.lat === 'number' ? user.lat : null,
+      lng: typeof user.lng === 'number' ? user.lng : null,
       is_active: user.is_active
     };
     next();

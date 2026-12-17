@@ -51,7 +51,8 @@ import {
   CartQuoteResponse,
   Complaint,
   SavedAddress,
-  PlatformSettings
+  PlatformSettings,
+  StructuredAddressDetails
 } from '../types.ts';
 import { api, authStorage } from '../services/api.ts';
 import {
@@ -60,7 +61,7 @@ import {
   normalizeProductType,
   formatSlabRangeLabel
 } from '../shared/quantityPricing.ts';
-import { OsmMapPicker } from './OsmMapPicker.tsx';
+import { OsmMapPicker, OsmMapPickerChangeMeta } from './OsmMapPicker.tsx';
 import { PWAInstallButton } from './PWAInstallButton.tsx';
 import { matchesProductSearch } from '../shared/productSearch.ts';
 
@@ -94,12 +95,16 @@ const CUSTOMER_LOCATION_STORAGE_KEY = 's_kirana_customer_location';
 const LEGACY_CUSTOMER_LOCATION_STORAGE_KEY = 'fmp_customer_location';
 
 interface AreaLocationMeta {
+  house_number?: string;
+  street?: string;
   locality?: string;
+  landmark?: string;
   city?: string;
   village?: string;
   district?: string;
   state?: string;
   pincode?: string;
+  country?: string;
   accuracyMeters?: number;
 }
 
@@ -109,6 +114,58 @@ interface StoredCustomerLocation extends AreaLocationMeta {
   confirmed: boolean;
   areaLabel: string;
   status: 'default' | 'gps_detected' | 'manual' | 'permission_denied' | 'error';
+}
+
+function cleanAddrStr(value: unknown, maxLen = 120): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+function cleanPincodeStr(value: unknown): string {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  return String(value).replace(/\D/g, '').slice(0, 6);
+}
+
+function composeStructuredAddress(fields: {
+  house_number?: string;
+  street?: string;
+  locality?: string;
+  landmark?: string;
+  village?: string;
+  city?: string;
+  district?: string;
+  state?: string;
+  pincode?: string;
+  country?: string;
+}): string {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  const pushPart = (raw?: string) => {
+    const val = cleanAddrStr(raw, 160);
+    if (!val) return;
+    const key = val.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    parts.push(val);
+  };
+
+  pushPart(fields.house_number);
+  pushPart(fields.street);
+  pushPart(fields.locality);
+  pushPart(fields.village);
+  pushPart(fields.city);
+  pushPart(fields.district);
+  const stateVal = cleanAddrStr(fields.state, 80);
+  const pinVal = cleanPincodeStr(fields.pincode);
+  if (stateVal && pinVal.length === 6) {
+    pushPart(`${stateVal} ${pinVal}`);
+  } else {
+    pushPart(stateVal);
+    if (pinVal.length === 6) pushPart(pinVal);
+  }
+  pushPart(fields.country);
+
+  return parts.join(', ');
 }
 
 function readStoredCustomerLocation(): StoredCustomerLocation | null {
@@ -135,12 +192,16 @@ function readStoredCustomerLocation(): StoredCustomerLocation | null {
       lng: confirmed ? lng : 0,
       confirmed,
       areaLabel: typeof parsed.areaLabel === 'string' && parsed.areaLabel.trim() ? parsed.areaLabel.trim() : 'Set Delivery Location',
+      house_number: typeof parsed.house_number === 'string' ? parsed.house_number : undefined,
+      street: typeof parsed.street === 'string' ? parsed.street : undefined,
       locality: typeof parsed.locality === 'string' ? parsed.locality : undefined,
+      landmark: typeof parsed.landmark === 'string' ? parsed.landmark : undefined,
       city: typeof parsed.city === 'string' ? parsed.city : undefined,
       village: typeof parsed.village === 'string' ? parsed.village : undefined,
       district: typeof parsed.district === 'string' ? parsed.district : undefined,
       state: typeof parsed.state === 'string' ? parsed.state : undefined,
-      pincode: typeof parsed.pincode === 'string' ? parsed.pincode : undefined,
+      pincode: typeof parsed.pincode === 'string' ? cleanPincodeStr(parsed.pincode) : undefined,
+      country: typeof parsed.country === 'string' ? parsed.country : undefined,
       accuracyMeters: typeof parsed.accuracyMeters === 'number' && Number.isFinite(parsed.accuracyMeters) ? parsed.accuracyMeters : undefined,
       status:
         parsed.status === 'gps_detected' || parsed.status === 'manual'
@@ -301,15 +362,64 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const initialSavedLocation = React.useMemo(() => readStoredCustomerLocation(), []);
   const prevUserRef = React.useRef<User | null>(currentUser);
 
-  // Checkout Form State
+  // Checkout & Structured Address Form State
+  const initialAddrDetails = currentUser?.address_details;
+  const initialComposedFromSaved = initialSavedLocation
+    ? composeStructuredAddress({
+        house_number: initialSavedLocation.house_number,
+        street: initialSavedLocation.street,
+        locality: initialSavedLocation.locality,
+        village: initialSavedLocation.village,
+        city: initialSavedLocation.city,
+        district: initialSavedLocation.district,
+        state: initialSavedLocation.state,
+        pincode: initialSavedLocation.pincode,
+        country: initialSavedLocation.country
+      })
+    : '';
   const [deliveryType, setDeliveryType] = useState<'immediate' | 'scheduled'>('immediate');
   const [scheduledDate, setScheduledDate] = useState<string>('');
   const [scheduledSlot, setScheduledSlot] = useState<string>('');
   const [tipAmount, setTipAmount] = useState<number>(0);
   const [customerName, setCustomerName] = useState<string>(currentUser?.name || '');
   const [customerPhone, setCustomerPhone] = useState<string>(currentUser?.phone || '');
-  const [deliveryAddress, setDeliveryAddress] = useState<string>(currentUser?.address || '');
-  const [landmark, setLandmark] = useState<string>(currentUser?.landmark || '');
+  const [addrHouseNumber, setAddrHouseNumber] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.house_number || initialSavedLocation?.house_number, 60)
+  );
+  const [addrStreet, setAddrStreet] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.street || initialSavedLocation?.street, 140)
+  );
+  const [addrLocality, setAddrLocality] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.locality || initialSavedLocation?.locality, 120)
+  );
+  const [addrCity, setAddrCity] = useState<string>(
+    cleanAddrStr(
+      initialAddrDetails?.village ||
+        initialAddrDetails?.city ||
+        currentUser?.city ||
+        initialSavedLocation?.village ||
+        initialSavedLocation?.city,
+      100
+    )
+  );
+  const [addrDistrict, setAddrDistrict] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.district || initialSavedLocation?.district, 100)
+  );
+  const [addrState, setAddrState] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.state || initialSavedLocation?.state, 80)
+  );
+  const [addrPincode, setAddrPincode] = useState<string>(
+    cleanPincodeStr(initialAddrDetails?.pincode || currentUser?.pincode || initialSavedLocation?.pincode)
+  );
+  const [addrCountry, setAddrCountry] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.country || initialSavedLocation?.country, 80)
+  );
+  const [deliveryAddress, setDeliveryAddress] = useState<string>(
+    currentUser?.address || initialComposedFromSaved || ''
+  );
+  const [landmark, setLandmark] = useState<string>(
+    cleanAddrStr(initialAddrDetails?.landmark || currentUser?.landmark || initialSavedLocation?.landmark, 120)
+  );
   const [checkoutSubmitting, setCheckoutSubmitting] = useState<boolean>(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
 
@@ -330,15 +440,21 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const [isLocationModalOpen, setIsLocationModalOpen] = useState<boolean>(false);
   const [areaLabel, setAreaLabel] = useState<string>(initialSavedLocation?.areaLabel || 'Set Delivery Location');
   const [selectedAreaMeta, setSelectedAreaMeta] = useState<AreaLocationMeta>({
-    locality: initialSavedLocation?.locality,
-    city: initialSavedLocation?.city,
-    village: initialSavedLocation?.village,
-    district: initialSavedLocation?.district,
-    state: initialSavedLocation?.state,
-    pincode: initialSavedLocation?.pincode,
+    house_number: initialAddrDetails?.house_number || initialSavedLocation?.house_number,
+    street: initialAddrDetails?.street || initialSavedLocation?.street,
+    locality: initialAddrDetails?.locality || initialSavedLocation?.locality,
+    landmark: initialAddrDetails?.landmark || initialSavedLocation?.landmark,
+    city: initialAddrDetails?.city || initialSavedLocation?.city,
+    village: initialAddrDetails?.village || initialSavedLocation?.village,
+    district: initialAddrDetails?.district || initialSavedLocation?.district,
+    state: initialAddrDetails?.state || initialSavedLocation?.state,
+    pincode: cleanPincodeStr(initialAddrDetails?.pincode || currentUser?.pincode || initialSavedLocation?.pincode) || undefined,
+    country: initialAddrDetails?.country || initialSavedLocation?.country,
     accuracyMeters: initialSavedLocation?.accuracyMeters
   });
   const [locatingCustomer, setLocatingCustomer] = useState<boolean>(false);
+  const [reverseLookupPending, setReverseLookupPending] = useState<boolean>(false);
+  const [reverseGeocodeFailed, setReverseGeocodeFailed] = useState<boolean>(false);
   const [locationStatus, setLocationStatus] = useState<'default' | 'gps_detected' | 'manual' | 'permission_denied' | 'error'>(
     initialSavedLocation?.status || 'default'
   );
@@ -491,7 +607,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const totalAmount = Math.round((cartSubtotal + deliveryCharge + handlingFee + (cartSubtotal > 0 ? tipAmount : 0)) * 100) / 100;
   const cartItemCount = cart.length;
 
-  // Persist customer selected area location in localStorage
+  // Persist customer selected area location in localStorage (lat/lng stored separately from text fields)
   useEffect(() => {
     try {
       if (hasUserMovedPin && customerLat !== 0 && customerLng !== 0) {
@@ -502,12 +618,16 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
             lng: customerLng,
             confirmed: true,
             areaLabel,
+            house_number: selectedAreaMeta.house_number,
+            street: selectedAreaMeta.street,
             locality: selectedAreaMeta.locality,
+            landmark: selectedAreaMeta.landmark,
             city: selectedAreaMeta.city,
             village: selectedAreaMeta.village,
             district: selectedAreaMeta.district,
             state: selectedAreaMeta.state,
             pincode: selectedAreaMeta.pincode,
+            country: selectedAreaMeta.country,
             accuracyMeters: selectedAreaMeta.accuracyMeters,
             status: locationStatus
           })
@@ -642,15 +762,150 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     loadCatalogData();
   }, []);
 
-  // Explicit user-initiated GPS location detection with graceful permission-denied handling
+  // Helper to update a single structured field and keep full composed deliveryAddress & metadata synchronized
+  const buildStructuredAddressPayload = (overrides?: Partial<StructuredAddressDetails>): StructuredAddressDetails => ({
+    house_number: cleanAddrStr(overrides?.house_number ?? addrHouseNumber, 60),
+    street: cleanAddrStr(overrides?.street ?? addrStreet, 140),
+    locality: cleanAddrStr(overrides?.locality ?? addrLocality, 120),
+    landmark: cleanAddrStr(overrides?.landmark ?? landmark, 120),
+    village: cleanAddrStr(overrides?.village ?? (selectedAreaMeta.village || ''), 100),
+    city: cleanAddrStr(overrides?.city ?? addrCity, 100),
+    district: cleanAddrStr(overrides?.district ?? addrDistrict, 100),
+    state: cleanAddrStr(overrides?.state ?? addrState, 80),
+    pincode: cleanPincodeStr(overrides?.pincode ?? addrPincode),
+    country: cleanAddrStr(overrides?.country ?? addrCountry, 80)
+  });
+
+  const updateStructuredField = (field: keyof StructuredAddressDetails, value: string) => {
+    const cleanVal = field === 'pincode' ? cleanPincodeStr(value) : value;
+    if (field === 'house_number') setAddrHouseNumber(cleanVal);
+    if (field === 'street') setAddrStreet(cleanVal);
+    if (field === 'locality') setAddrLocality(cleanVal);
+    if (field === 'landmark') setLandmark(cleanVal);
+    if (field === 'city') setAddrCity(cleanVal);
+    if (field === 'district') setAddrDistrict(cleanVal);
+    if (field === 'state') setAddrState(cleanVal);
+    if (field === 'pincode') setAddrPincode(cleanVal);
+    if (field === 'country') setAddrCountry(cleanVal);
+
+    const nextDetails = buildStructuredAddressPayload({
+      [field]: cleanVal,
+      ...(field === 'city' ? { village: cleanAddrStr(cleanVal, 100) } : {})
+    });
+
+    setSelectedAreaMeta(prev => ({
+      ...prev,
+      house_number: nextDetails.house_number || undefined,
+      street: nextDetails.street || undefined,
+      locality: nextDetails.locality || undefined,
+      landmark: nextDetails.landmark || undefined,
+      city: nextDetails.city || undefined,
+      village: nextDetails.village || undefined,
+      district: nextDetails.district || undefined,
+      state: nextDetails.state || undefined,
+      pincode: nextDetails.pincode || undefined,
+      country: nextDetails.country || undefined
+    }));
+
+    const composed = composeStructuredAddress(nextDetails);
+    if (composed) {
+      setDeliveryAddress(composed);
+    }
+    const primaryLabel = nextDetails.locality || nextDetails.city || nextDetails.village || nextDetails.district;
+    if (primaryLabel) {
+      setAreaLabel(`${primaryLabel}${nextDetails.state ? `, ${nextDetails.state}` : ''}`);
+    }
+  };
+
+  // Apply structured address components from reverse geocoding / map search (never inventing missing fields)
+  const applyResolvedLocationToForm = (
+    displayAddress: string | undefined,
+    meta: OsmMapPickerChangeMeta | undefined,
+    coords: { lat: number; lng: number }
+  ): string => {
+    if (meta?.reverseFailed) {
+      setReverseGeocodeFailed(true);
+      setAreaLabel(`GPS Pin (${coords.lat.toFixed(3)}, ${coords.lng.toFixed(3)})`);
+      return '';
+    }
+
+    setReverseGeocodeFailed(false);
+
+    const houseNumber = cleanAddrStr(meta?.house_number, 60);
+    const street = cleanAddrStr(meta?.street, 140);
+    const locality = cleanAddrStr(meta?.locality, 120);
+    const landmarkVal = cleanAddrStr(meta?.landmark, 120);
+    const village = cleanAddrStr(meta?.village, 100);
+    const city = cleanAddrStr(meta?.city, 100);
+    const cityOrVillage = village || city;
+    const district = cleanAddrStr(meta?.district, 100);
+    const state = cleanAddrStr(meta?.state, 80);
+    const pincode = cleanPincodeStr(meta?.postcode);
+    const country = cleanAddrStr(meta?.country, 80);
+
+    setAddrHouseNumber(houseNumber);
+    setAddrStreet(street);
+    setAddrLocality(locality);
+    setLandmark(landmarkVal);
+    setAddrCity(cityOrVillage);
+    setAddrDistrict(district);
+    setAddrState(state);
+    setAddrPincode(pincode);
+    setAddrCountry(country);
+
+    setSelectedAreaMeta({
+      house_number: houseNumber || undefined,
+      street: street || undefined,
+      locality: locality || undefined,
+      landmark: landmarkVal || undefined,
+      city: city || undefined,
+      village: village || undefined,
+      district: district || undefined,
+      state: state || undefined,
+      pincode: pincode || undefined,
+      country: country || undefined,
+      accuracyMeters: meta?.accuracyMeters
+    });
+
+    const composed = composeStructuredAddress({
+      house_number: houseNumber,
+      street,
+      locality,
+      village,
+      city,
+      district,
+      state,
+      pincode,
+      country
+    });
+
+    const rawDisplay = cleanAddrStr(meta?.formatted_address || displayAddress, 280);
+    const isCoordFallback = /^pinned location\s*\(/i.test(rawDisplay);
+    const finalAddress = composed || (!isCoordFallback ? rawDisplay : '');
+    if (finalAddress) {
+      setDeliveryAddress(finalAddress);
+    }
+
+    const primaryArea = locality || cityOrVillage || district;
+    const stateTail = state ? `, ${state}` : '';
+    const label = primaryArea
+      ? `${primaryArea}${stateTail}`
+      : finalAddress
+      ? finalAddress.split(',')[0].trim()
+      : `${coords.lat.toFixed(3)}, ${coords.lng.toFixed(3)}`;
+    setAreaLabel(label);
+    return label;
+  };
+
+  // Explicit user-initiated GPS location detection with graceful permission-denied & reverse-geocode handling
   const handleDetectCustomerLocation = () => {
     if (!window.isSecureContext) {
       setLocationStatus('error');
       setLocationNotice({
         type: 'error',
         title: 'HTTPS Required for Automatic GPS',
-        message: 'Automatic GPS detection requires a secure HTTPS connection. You can choose your location manually anytime.',
-        steps: ['Tap "Change Location" to search your area or drop a pin on the map.']
+        message: 'Automatic GPS detection requires a secure HTTPS connection. Please enter your address manually or pick your area on the map.',
+        steps: ['Tap "Set on Map" to search your area or enter your address details manually below.']
       });
       return;
     }
@@ -660,13 +915,14 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       setLocationNotice({
         type: 'error',
         title: 'GPS Not Supported',
-        message: 'Your browser does not support automatic location detection. Please pick your location manually.',
-        steps: ['Tap "Change Location" to search your neighborhood or drop a pin on the map.']
+        message: 'Your browser does not support automatic location detection. Please enter your delivery address manually.',
+        steps: ['Tap "Set on Map" to search your neighborhood or type your address in checkout.']
       });
       return;
     }
 
     setLocatingCustomer(true);
+    setReverseLookupPending(false);
     setLocationNotice(null);
 
     const onSuccess = async (pos: GeolocationPosition) => {
@@ -682,53 +938,71 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       setCustomerLat(newLat);
       setCustomerLng(newLng);
       setLocationStatus('gps_detected');
-      setSelectedAreaMeta({ accuracyMeters });
+      setReverseLookupPending(true);
 
       let detectedCityLabel = '';
+      let reverseFailed = false;
+      let missingHouseOrLandmark = false;
+
       try {
         const rev = await api.reverseGeocodeLocation(newLat, newLng);
-        const revAddress = (rev?.formatted_address || rev?.display_name || '').trim();
-        const revLandmark = (rev?.landmark || '').trim();
-        const primaryArea = (rev?.locality || rev?.city || rev?.village || '').trim();
-        const stateTail = rev?.state ? `, ${rev.state}` : '';
-        if (primaryArea) {
-          detectedCityLabel = `${primaryArea}${stateTail}`;
-          setAreaLabel(detectedCityLabel);
-        } else if (revAddress) {
-          const cleaned = revAddress.split(',').map(s => s.trim()).filter(Boolean).slice(0, 4).join(', ');
-          if (cleaned) {
-            detectedCityLabel = cleaned.split(',')[0] || 'Detected Location';
-            setAreaLabel(detectedCityLabel);
-          }
+        reverseFailed = Boolean(rev?.network_error || rev?.source === 'coordinates');
+        if (reverseFailed) {
+          applyResolvedLocationToForm(undefined, { reverseFailed: true, accuracyMeters, source: 'gps' }, { lat: newLat, lng: newLng });
         } else {
-          setAreaLabel(`${newLat.toFixed(3)}, ${newLng.toFixed(3)}`);
+          detectedCityLabel = applyResolvedLocationToForm(
+            rev?.formatted_address || rev?.display_name || '',
+            {
+              house_number: rev?.house_number,
+              street: rev?.street,
+              landmark: rev?.landmark,
+              locality: rev?.locality,
+              village: rev?.village,
+              city: rev?.city,
+              district: rev?.district,
+              state: rev?.state,
+              postcode: rev?.postcode,
+              country: rev?.country,
+              formatted_address: rev?.formatted_address,
+              accuracyMeters,
+              source: 'gps'
+            },
+            { lat: newLat, lng: newLng }
+          );
+          missingHouseOrLandmark = !rev?.house_number || !rev?.landmark;
         }
-        if (revAddress) {
-          setDeliveryAddress(revAddress.split(',').map(s => s.trim()).filter(Boolean).slice(0, 4).join(', '));
-        }
-        if (revLandmark) setLandmark(revLandmark);
-        setSelectedAreaMeta({
-          locality: rev?.locality,
-          city: rev?.city,
-          village: rev?.village,
-          district: rev?.district,
-          state: rev?.state,
-          pincode: rev?.postcode,
-          accuracyMeters
-        });
       } catch {
-        setAreaLabel(`${newLat.toFixed(3)}, ${newLng.toFixed(3)}`);
+        reverseFailed = true;
+        applyResolvedLocationToForm(undefined, { reverseFailed: true, accuracyMeters, source: 'gps' }, { lat: newLat, lng: newLng });
       } finally {
+        setReverseLookupPending(false);
         setLocatingCustomer(false);
-        setLocationNotice({
-          type: isApproximate ? 'error' : 'success',
-          title: isApproximate ? 'Approximate GPS Location Detected' : 'Delivery Location Updated',
-          message:
-            isApproximate && accuracyMeters
-              ? `Browser reported an approximate location (±${(accuracyMeters / 1000).toFixed(1)} km accuracy${detectedCityLabel ? ` near ${detectedCityLabel}` : ''}). Use "Change Location" to adjust your exact street or PIN.`
-              : `Your S Kirana delivery pin has been set${typeof accuracyMeters === 'number' ? ` (±${accuracyMeters} m)` : ''}.`,
-          steps: isApproximate ? ['Tap "Change Location" to refine your exact pin on the map.'] : undefined
-        });
+
+        if (reverseFailed) {
+          setLocationNotice({
+            type: 'error',
+            title: 'GPS Coordinates Saved — Complete Address Manually',
+            message: `Detected GPS coordinates (${newLat.toFixed(4)}, ${newLng.toFixed(4)}), but could not fetch street & PIN details automatically. Please enter your House No., Street, Locality, City, and PIN Code manually.`,
+            steps: ['Your GPS coordinates are saved separately for delivery fee calculation. Fill in your editable address fields in Checkout or Profile.']
+          });
+        } else if (isApproximate && accuracyMeters) {
+          setLocationNotice({
+            type: 'error',
+            title: 'Approximate GPS Location Detected',
+            message: `Browser reported an approximate location (±${(accuracyMeters / 1000).toFixed(1)} km accuracy${detectedCityLabel ? ` near ${detectedCityLabel}` : ''}). Review and edit your street, House/Flat No., or PIN Code.`,
+            steps: ['Tap "Set on Map" to refine your exact pin or edit any address field in Checkout.']
+          });
+        } else {
+          setLocationNotice({
+            type: 'success',
+            title: 'Location & Address Auto-Filled',
+            message: `Detected address${detectedCityLabel ? ` (${detectedCityLabel})` : ''}${typeof accuracyMeters === 'number' ? ` (±${accuracyMeters} m)` : ''}.${
+              missingHouseOrLandmark
+                ? ' House/Flat No. or Landmark was not returned by map data — please enter if applicable.'
+                : ''
+            }`
+          });
+        }
       }
     };
 
@@ -738,15 +1012,16 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
           onSuccess,
           fallbackErr => {
             setLocatingCustomer(false);
+            setReverseLookupPending(false);
             setLocationStatus(fallbackErr?.code === 1 ? 'permission_denied' : 'error');
             setLocationNotice({
               type: 'error',
               title: fallbackErr?.code === 1 ? 'Location Permission Denied' : 'Location Lookup Timed Out',
               message:
                 fallbackErr?.code === 1
-                  ? 'Location access was blocked. Select your delivery pin manually anytime.'
-                  : 'GPS signal timed out. Try again or pick your delivery pin manually.',
-              steps: ['Tap "Change Location" to search your area or drop your map pin.']
+                  ? 'Location access was blocked. You can search on the map or enter your full address manually.'
+                  : 'GPS signal timed out. Try again or enter your delivery address manually.',
+              steps: ['Tap "Set on Map" to search your area, or fill in your address details manually in Checkout.']
             });
           },
           { enableHighAccuracy: false, timeout: 6000, maximumAge: 60000 }
@@ -755,15 +1030,18 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       }
 
       setLocatingCustomer(false);
+      setReverseLookupPending(false);
       const denied = err?.code === 1;
       setLocationStatus(denied ? 'permission_denied' : 'error');
       setLocationNotice({
         type: 'error',
         title: denied ? 'Location Permission Denied' : err?.code === 2 ? 'GPS / Location Services Off' : 'Location Timeout',
         message: denied
-          ? 'Location permission was denied. You can search or pin your delivery location manually.'
-          : 'Could not read GPS right now. Manual location selection is ready.',
-        steps: ['Tap "Change Location" to search your area or pin your address on the map.']
+          ? 'Location permission was denied. Enable browser location permission or enter your delivery address manually.'
+          : err?.code === 2
+          ? 'Device GPS or location services appear to be turned off. Please enable GPS or enter your address manually.'
+          : 'Could not read GPS in time. Please try again or enter your address manually.',
+        steps: ['Tap "Set on Map" to search your area, or type your complete address in Checkout.']
       });
     };
 
@@ -857,10 +1135,45 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       setCustomerName(currentUser.name || '');
       setCustomerPhone(currentUser.phone || '');
       if (!hasUserMovedPin) {
+        const d = currentUser.address_details;
         setDeliveryAddress(currentUser.address || '');
-        setLandmark(currentUser.landmark || '');
-        if (currentUser.city) {
-          setAreaLabel(currentUser.city);
+        setLandmark(cleanAddrStr(d?.landmark || currentUser.landmark, 120));
+        setAddrHouseNumber(cleanAddrStr(d?.house_number, 60));
+        setAddrStreet(cleanAddrStr(d?.street, 140));
+        setAddrLocality(cleanAddrStr(d?.locality, 120));
+        setAddrCity(cleanAddrStr(d?.village || d?.city || currentUser.city, 100));
+        setAddrDistrict(cleanAddrStr(d?.district, 100));
+        setAddrState(cleanAddrStr(d?.state, 80));
+        setAddrPincode(cleanPincodeStr(d?.pincode || currentUser.pincode));
+        setAddrCountry(cleanAddrStr(d?.country, 80));
+        if (d || currentUser.city || currentUser.pincode) {
+          setSelectedAreaMeta(prev => ({
+            ...prev,
+            house_number: d?.house_number || prev.house_number,
+            street: d?.street || prev.street,
+            locality: d?.locality || prev.locality,
+            landmark: d?.landmark || currentUser.landmark || prev.landmark,
+            village: d?.village || prev.village,
+            city: d?.city || currentUser.city || prev.city,
+            district: d?.district || prev.district,
+            state: d?.state || prev.state,
+            pincode: cleanPincodeStr(d?.pincode || currentUser.pincode) || prev.pincode,
+            country: d?.country || prev.country
+          }));
+        }
+        if (
+          typeof currentUser.lat === 'number' &&
+          typeof currentUser.lng === 'number' &&
+          currentUser.lat !== 0 &&
+          currentUser.lng !== 0
+        ) {
+          setCustomerLat(currentUser.lat);
+          setCustomerLng(currentUser.lng);
+          setHasUserMovedPin(true);
+        }
+        if (d?.locality || d?.city || currentUser.city) {
+          const areaPart = d?.locality || d?.city || currentUser.city || '';
+          setAreaLabel(`${areaPart}${d?.state ? `, ${d.state}` : ''}`);
         }
       }
     } else {
@@ -869,6 +1182,14 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       if (wasLoggedIn) {
         setDeliveryAddress('');
         setLandmark('');
+        setAddrHouseNumber('');
+        setAddrStreet('');
+        setAddrLocality('');
+        setAddrCity('');
+        setAddrDistrict('');
+        setAddrState('');
+        setAddrPincode('');
+        setAddrCountry('');
         setDeliveryQuote(null);
         setQuoteError(null);
       }
@@ -993,10 +1314,18 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     setProfileSaving(true);
     setProfileMessage(null);
     try {
+      const details = buildStructuredAddressPayload();
+      const composed = composeStructuredAddress(details);
+      const finalAddress = (deliveryAddress.trim() || composed).trim();
       const res = await api.updateProfile({
         name: customerName.trim(),
-        address: deliveryAddress.trim(),
-        landmark: landmark.trim()
+        address: finalAddress,
+        landmark: landmark.trim(),
+        city: details.city || details.village || '',
+        pincode: details.pincode || '',
+        address_details: details,
+        lat: hasUserMovedPin && customerLat !== 0 ? customerLat : null,
+        lng: hasUserMovedPin && customerLng !== 0 ? customerLng : null
       });
       setProfileMessage('Address & profile updated successfully!');
       setIsEditingAddress(false);
@@ -1017,14 +1346,41 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const handleSelectSavedAddress = (addr: SavedAddress) => {
     setSelectedSavedAddressId(addr.id);
     setDeliveryAddress(addr.address);
-    if (addr.landmark) setLandmark(addr.landmark);
+    const d = addr.address_details;
+    setAddrHouseNumber(cleanAddrStr(d?.house_number, 60));
+    setAddrStreet(cleanAddrStr(d?.street, 140));
+    setAddrLocality(cleanAddrStr(d?.locality, 120));
+    setAddrCity(cleanAddrStr(d?.village || d?.city, 100));
+    setAddrDistrict(cleanAddrStr(d?.district, 100));
+    setAddrState(cleanAddrStr(d?.state, 80));
+    setAddrPincode(cleanPincodeStr(d?.pincode || addr.pincode));
+    setAddrCountry(cleanAddrStr(d?.country, 80));
+    setLandmark(cleanAddrStr(d?.landmark || addr.landmark, 120));
     if (addr.recipient_name) setCustomerName(addr.recipient_name);
     if (addr.phone) setCustomerPhone(addr.phone);
+    setSelectedAreaMeta(prev => ({
+      ...prev,
+      house_number: d?.house_number,
+      street: d?.street,
+      locality: d?.locality,
+      landmark: d?.landmark || addr.landmark,
+      village: d?.village,
+      city: d?.city,
+      district: d?.district,
+      state: d?.state,
+      pincode: cleanPincodeStr(d?.pincode || addr.pincode) || undefined,
+      country: d?.country
+    }));
+    if (d?.locality || d?.city || d?.village) {
+      const areaPart = d?.locality || d?.city || d?.village || '';
+      setAreaLabel(`${areaPart}${d?.state ? `, ${d.state}` : ''}`);
+    }
     if (typeof addr.lat === 'number' && typeof addr.lng === 'number' && addr.lat !== 0 && addr.lng !== 0) {
       setCustomerLat(addr.lat);
       setCustomerLng(addr.lng);
       setHasUserMovedPin(true);
     }
+    setReverseGeocodeFailed(false);
     setCheckoutError(null);
     setAddressSaveNotice(null);
   };
@@ -1035,7 +1391,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       onOpenAuth();
       return;
     }
-    const cleanAddr = deliveryAddress.trim();
+    const details = buildStructuredAddressPayload();
+    const cleanAddr = (composeStructuredAddress(details) || deliveryAddress).trim();
     const cleanPhone = customerPhone.trim().replace(/\D/g, '');
     if (cleanAddr.length < 5) {
       setCheckoutError('Please enter a complete street/house address (min 5 characters) before saving.');
@@ -1055,7 +1412,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
         phone: cleanPhone,
         address: cleanAddr,
         landmark: landmark.trim(),
-        pincode: selectedAreaMeta.pincode || currentUser?.pincode || '',
+        pincode: details.pincode || selectedAreaMeta.pincode || currentUser?.pincode || '',
+        address_details: details,
         lat: hasUserMovedPin ? customerLat : null,
         lng: hasUserMovedPin ? customerLng : null,
         is_default: savedAddresses.length === 0
@@ -1094,8 +1452,11 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
     const finalName = (customerName || currentUser.name || '').trim();
     const finalPhone = (customerPhone || currentUser.phone || '').trim().replace(/\D/g, '');
-    const finalAddress = (deliveryAddress || currentUser.address || '').trim();
+    const addressDetails = buildStructuredAddressPayload();
+    const composedAddress = composeStructuredAddress(addressDetails);
+    const finalAddress = (composedAddress || deliveryAddress || currentUser.address || '').trim();
     const finalLandmark = (landmark || currentUser.landmark || '').trim();
+    const finalPincode = cleanPincodeStr(addressDetails.pincode || selectedAreaMeta.pincode || currentUser?.pincode || '');
 
     if (!finalName || finalPhone.length < 10) {
       setCheckoutError('Please provide your full name and a valid 10-digit mobile number.');
@@ -1103,7 +1464,12 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
     }
 
     if (!finalAddress || finalAddress.length < 5) {
-      setCheckoutError('Please enter a complete delivery address (house/flat no., street, and area).');
+      setCheckoutError('Please enter a complete delivery address (house/flat no., street, locality, city).');
+      return;
+    }
+
+    if (addrPincode.trim() && finalPincode.length !== 6) {
+      setCheckoutError('PIN Code must be a valid 6-digit number.');
       return;
     }
 
@@ -1156,7 +1522,8 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
         customer_phone: finalPhone,
         delivery_address: finalAddress,
         landmark: finalLandmark,
-        pincode: selectedAreaMeta.pincode || currentUser?.pincode || '',
+        pincode: finalPincode,
+        address_details: addressDetails,
         delivery_type: deliveryType,
         scheduled_date: deliveryType === 'scheduled' ? scheduledDate : 'Immediate Express',
         time_slot: deliveryType === 'scheduled' ? (matchedSlot?.time_window || scheduledSlot) : 'Within 30-45 mins',
@@ -2237,6 +2604,26 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
                 {isEditingAddress ? (
                   <form onSubmit={handleSaveProfile} className="space-y-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={handleDetectCustomerLocation}
+                      disabled={locatingCustomer}
+                      className="w-full py-1.5 px-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                    >
+                      {locatingCustomer ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Crosshair className="w-3.5 h-3.5" />
+                      )}
+                      <span>{locatingCustomer ? 'Detecting GPS & Address...' : 'Use Current Location (Auto-Fill)'}</span>
+                    </button>
+
+                    {reverseGeocodeFailed && (
+                      <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[10px] text-amber-900">
+                        Automatic street lookup failed for your GPS coordinates. Please enter your address manually below.
+                      </div>
+                    )}
+
                     <div>
                       <label className="block text-[10px] font-bold text-gray-500">Full Name</label>
                       <input
@@ -2247,24 +2634,120 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                         required
                       />
                     </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">House / Flat No.</label>
+                        <input
+                          type="text"
+                          value={addrHouseNumber}
+                          onChange={e => updateStructuredField('house_number', e.target.value)}
+                          placeholder="Flat / House No."
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">PIN Code</label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={addrPincode}
+                          onChange={e => updateStructuredField('pincode', e.target.value)}
+                          placeholder="6-digit PIN"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs font-mono"
+                        />
+                      </div>
+                    </div>
+
                     <div>
-                      <label className="block text-[10px] font-bold text-gray-500">Delivery Address</label>
+                      <label className="block text-[10px] font-bold text-gray-500">Building / Street</label>
+                      <input
+                        type="text"
+                        value={addrStreet}
+                        onChange={e => updateStructuredField('street', e.target.value)}
+                        placeholder="Building name or street"
+                        className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">Area / Locality</label>
+                        <input
+                          type="text"
+                          value={addrLocality}
+                          onChange={e => updateStructuredField('locality', e.target.value)}
+                          placeholder="Area / Colony"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">Landmark (Optional)</label>
+                        <input
+                          type="text"
+                          value={landmark}
+                          onChange={e => updateStructuredField('landmark', e.target.value)}
+                          placeholder="Near Chowk / Temple"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">Village / City</label>
+                        <input
+                          type="text"
+                          value={addrCity}
+                          onChange={e => updateStructuredField('city', e.target.value)}
+                          placeholder="City / Town / Village"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">District</label>
+                        <input
+                          type="text"
+                          value={addrDistrict}
+                          onChange={e => updateStructuredField('district', e.target.value)}
+                          placeholder="District"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">State</label>
+                        <input
+                          type="text"
+                          value={addrState}
+                          onChange={e => updateStructuredField('state', e.target.value)}
+                          placeholder="State"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-gray-500">Country</label>
+                        <input
+                          type="text"
+                          value={addrCountry}
+                          onChange={e => updateStructuredField('country', e.target.value)}
+                          placeholder="Country"
+                          className="w-full p-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-bold text-gray-500">Full Delivery Address</label>
                       <textarea
                         rows={2}
                         value={deliveryAddress}
                         onChange={e => setDeliveryAddress(e.target.value)}
                         className="w-full p-2 bg-white border border-gray-200 rounded-lg text-xs"
                         required
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-[10px] font-bold text-gray-500">Landmark</label>
-                      <input
-                        type="text"
-                        value={landmark}
-                        onChange={e => setLandmark(e.target.value)}
-                        placeholder="e.g. Near Main Market or Chowk"
-                        className="w-full p-2 bg-white border border-gray-200 rounded-lg text-xs"
                       />
                     </div>
                     <button
@@ -3152,38 +3635,13 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             setCustomerLng(newLng);
                             setLocationStatus(meta?.source === 'gps' ? 'gps_detected' : 'manual');
                             setCheckoutError(null);
-                            const nextMeta: AreaLocationMeta = {
-                              locality: meta?.locality,
-                              city: meta?.city,
-                              village: meta?.village,
-                              district: meta?.district,
-                              state: meta?.state,
-                              pincode: meta?.postcode ? meta.postcode.replace(/\D/g, '').slice(0, 6) : undefined,
-                              accuracyMeters: meta?.accuracyMeters
-                            };
-                            setSelectedAreaMeta(nextMeta);
-                            const primaryLabel = (meta?.locality || meta?.city || meta?.village || '').trim();
-                            const stateTail = meta?.state ? `, ${meta.state}` : '';
-                            if (primaryLabel) {
-                              setAreaLabel(`${primaryLabel}${stateTail}`);
+                            if (meta?.reversePending) {
+                              setReverseLookupPending(true);
+                              setReverseGeocodeFailed(false);
+                              return;
                             }
-                            if (displayAddress && displayAddress.trim()) {
-                              const cleaned = displayAddress
-                                .split(',')
-                                .map(s => s.trim())
-                                .filter(Boolean)
-                                .slice(0, 4)
-                                .join(', ');
-                              if (cleaned) {
-                                setDeliveryAddress(cleaned);
-                                if (!primaryLabel) {
-                                  setAreaLabel(cleaned.split(',')[0] || 'Selected Area');
-                                }
-                              }
-                            }
-                            if (meta?.landmark && meta.landmark.trim()) {
-                              setLandmark(meta.landmark.trim());
-                            }
+                            setReverseLookupPending(false);
+                            applyResolvedLocationToForm(displayAddress, meta, { lat: newLat, lng: newLng });
                           }}
                         />
                       )}
@@ -3260,24 +3718,57 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                       </div>
                     )}
 
-                    {/* Delivery & Contact fields */}
-                    <div className="space-y-2 text-xs">
-                      <div>
-                        <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Customer Name</label>
-                        <input
-                          type="text"
-                          required
-                          value={customerName}
-                          onChange={e => setCustomerName(e.target.value)}
-                          placeholder="Your full name"
-                          className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
-                        />
+                    {/* Contact & Structured Editable Address Form */}
+                    <div className="bg-white rounded-2xl p-3 border border-gray-200 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-extrabold text-gray-900 text-xs">Delivery &amp; Address Details</span>
+                        {reverseLookupPending && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded-lg">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            Auto-filling address...
+                          </span>
+                        )}
                       </div>
+
+                      {reverseGeocodeFailed && (
+                        <div
+                          role="alert"
+                          className="p-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 flex items-start gap-1.5"
+                        >
+                          <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                          <span>
+                            GPS coordinates are pinned ({customerLat.toFixed(4)}, {customerLng.toFixed(4)}), but automatic address lookup failed. Enter your street, locality, city, and PIN Code manually below.
+                          </span>
+                        </div>
+                      )}
+
+                      {hasUserMovedPin && !reverseGeocodeFailed && !reverseLookupPending && !addrHouseNumber && (
+                        <div className="p-2 rounded-xl bg-blue-50 border border-blue-200 text-[10px] text-blue-900">
+                          House / Flat No. was not present in map data — add it below if applicable. All fields remain editable.
+                        </div>
+                      )}
 
                       <div className="grid grid-cols-2 gap-2">
                         <div>
-                          <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Mobile Number</label>
+                          <label htmlFor="checkout-customer-name" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            Customer Name
+                          </label>
                           <input
+                            id="checkout-customer-name"
+                            type="text"
+                            required
+                            value={customerName}
+                            onChange={e => setCustomerName(e.target.value)}
+                            placeholder="Your full name"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="checkout-customer-phone" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            Mobile Number
+                          </label>
+                          <input
+                            id="checkout-customer-phone"
                             type="tel"
                             required
                             value={customerPhone}
@@ -3286,61 +3777,184 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold"
                           />
                         </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
                         <div>
-                          <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Landmark</label>
+                          <label htmlFor="addr-house-number" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            House / Flat Number
+                          </label>
                           <input
+                            id="addr-house-number"
+                            type="text"
+                            value={addrHouseNumber}
+                            onChange={e => updateStructuredField('house_number', e.target.value)}
+                            placeholder="e.g. Flat 204 / H.No. 15"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="addr-pincode" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            PIN Code
+                          </label>
+                          <input
+                            id="addr-pincode"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={addrPincode}
+                            onChange={e => updateStructuredField('pincode', e.target.value)}
+                            placeholder="6-digit PIN Code"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs font-mono"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="addr-street" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                          Building / Street
+                        </label>
+                        <input
+                          id="addr-street"
+                          type="text"
+                          value={addrStreet}
+                          onChange={e => updateStructuredField('street', e.target.value)}
+                          placeholder="Building, apartment, or street name"
+                          className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label htmlFor="addr-locality" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            Area / Locality
+                          </label>
+                          <input
+                            id="addr-locality"
+                            type="text"
+                            value={addrLocality}
+                            onChange={e => updateStructuredField('locality', e.target.value)}
+                            placeholder="Colony, sector, or area"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="addr-landmark" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            Landmark (Optional)
+                          </label>
+                          <input
+                            id="addr-landmark"
                             type="text"
                             value={landmark}
-                            onChange={e => setLandmark(e.target.value)}
+                            onChange={e => updateStructuredField('landmark', e.target.value)}
                             placeholder="e.g. Near Main Market"
                             className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
                           />
                         </div>
                       </div>
 
-                      <div className="space-y-2">
+                      <div className="grid grid-cols-2 gap-2">
                         <div>
-                          <label className="block text-[10px] font-bold text-gray-600 mb-0.5">Delivery Address</label>
-                          <textarea
-                            rows={2}
-                            required
-                            value={deliveryAddress}
-                            onChange={e => setDeliveryAddress(e.target.value)}
-                            placeholder="House/Flat no., Street name, Locality, City"
+                          <label htmlFor="addr-city" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            Village / City
+                          </label>
+                          <input
+                            id="addr-city"
+                            type="text"
+                            value={addrCity}
+                            onChange={e => updateStructuredField('city', e.target.value)}
+                            placeholder="City, town, or village"
                             className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
                           />
                         </div>
-
-                        {currentUser && (
-                          <div className="flex items-center gap-2 bg-white border border-gray-200 rounded-xl p-2">
-                            <select
-                              value={newAddressLabel}
-                              onChange={e => setNewAddressLabel(e.target.value)}
-                              className="bg-gray-50 border border-gray-200 rounded-lg px-2 py-1 text-[11px] font-bold text-gray-700"
-                            >
-                              <option value="Home">Home</option>
-                              <option value="Work">Work</option>
-                              <option value="Shop">Shop</option>
-                              <option value="Other">Other</option>
-                            </select>
-                            <button
-                              type="button"
-                              onClick={handleSaveNewCheckoutAddress}
-                              disabled={savingNewAddress}
-                              className="flex-1 py-1 px-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
-                            >
-                              <BookmarkPlus className="w-3.5 h-3.5" />
-                              <span>{savingNewAddress ? 'Saving...' : 'Save Address for Future Orders'}</span>
-                            </button>
-                          </div>
-                        )}
-
-                        {addressSaveNotice && (
-                          <div className="text-[11px] text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
-                            {addressSaveNotice}
-                          </div>
-                        )}
+                        <div>
+                          <label htmlFor="addr-district" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            District
+                          </label>
+                          <input
+                            id="addr-district"
+                            type="text"
+                            value={addrDistrict}
+                            onChange={e => updateStructuredField('district', e.target.value)}
+                            placeholder="District"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                          />
+                        </div>
                       </div>
+
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label htmlFor="addr-state" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            State
+                          </label>
+                          <input
+                            id="addr-state"
+                            type="text"
+                            value={addrState}
+                            onChange={e => updateStructuredField('state', e.target.value)}
+                            placeholder="State"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="addr-country" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                            Country
+                          </label>
+                          <input
+                            id="addr-country"
+                            type="text"
+                            value={addrCountry}
+                            onChange={e => updateStructuredField('country', e.target.value)}
+                            placeholder="Country"
+                            className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label htmlFor="addr-full-delivery" className="block text-[10px] font-bold text-gray-600 mb-0.5">
+                          Full Delivery Address (Combined / Editable)
+                        </label>
+                        <textarea
+                          id="addr-full-delivery"
+                          rows={2}
+                          required
+                          value={deliveryAddress}
+                          onChange={e => setDeliveryAddress(e.target.value)}
+                          placeholder="House/Flat no., Street name, Locality, City, District, State, PIN"
+                          className="w-full p-2 bg-white border border-gray-200 rounded-xl text-xs"
+                        />
+                      </div>
+
+                      {currentUser && (
+                        <div className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-xl p-2">
+                          <select
+                            value={newAddressLabel}
+                            onChange={e => setNewAddressLabel(e.target.value)}
+                            className="bg-white border border-gray-200 rounded-lg px-2 py-1 text-[11px] font-bold text-gray-700"
+                          >
+                            <option value="Home">Home</option>
+                            <option value="Work">Work</option>
+                            <option value="Shop">Shop</option>
+                            <option value="Other">Other</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={handleSaveNewCheckoutAddress}
+                            disabled={savingNewAddress}
+                            className="flex-1 py-1 px-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-lg font-bold text-[11px] flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+                          >
+                            <BookmarkPlus className="w-3.5 h-3.5" />
+                            <span>{savingNewAddress ? 'Saving...' : 'Save Address for Future Orders'}</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {addressSaveNotice && (
+                        <div className="text-[11px] text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg">
+                          {addressSaveNotice}
+                        </div>
+                      )}
                     </div>
 
                     {/* Optional Delivery Partner Tip */}
@@ -4288,45 +4902,102 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 setLocationStatus(meta?.source === 'gps' ? 'gps_detected' : 'manual');
                 setLocationNotice(null);
 
-                const nextMeta: AreaLocationMeta = {
-                  locality: meta?.locality,
-                  city: meta?.city,
-                  village: meta?.village,
-                  district: meta?.district,
-                  state: meta?.state,
-                  pincode: meta?.postcode ? meta.postcode.replace(/\D/g, '').slice(0, 6) : undefined,
-                  accuracyMeters: meta?.accuracyMeters
-                };
-                setSelectedAreaMeta(nextMeta);
-
-                const primaryLabel = (meta?.locality || meta?.city || meta?.village || '').trim();
-                const stateLabel = meta?.state ? `, ${meta.state}` : '';
-                if (primaryLabel) {
-                  setAreaLabel(`${primaryLabel}${stateLabel}`);
-                } else if (displayAddress && displayAddress.trim()) {
-                  const firstPart = displayAddress
-                    .split(',')
-                    .map(s => s.trim())
-                    .filter(Boolean)[0];
-                  setAreaLabel(firstPart || 'Selected Area');
+                if (meta?.reversePending) {
+                  setReverseLookupPending(true);
+                  setReverseGeocodeFailed(false);
+                  return;
                 }
-
-                if (displayAddress && displayAddress.trim()) {
-                  const cleaned = displayAddress
-                    .split(',')
-                    .map(s => s.trim())
-                    .filter(Boolean)
-                    .slice(0, 4)
-                    .join(', ');
-                  if (cleaned) {
-                    setDeliveryAddress(cleaned);
-                  }
-                }
-                if (meta?.landmark && meta.landmark.trim()) {
-                  setLandmark(meta.landmark.trim());
-                }
+                setReverseLookupPending(false);
+                applyResolvedLocationToForm(displayAddress, meta, { lat: newLat, lng: newLng });
               }}
             />
+
+            {hasUserMovedPin && (
+              <div className="bg-gray-50 border border-gray-200 rounded-2xl p-2.5 space-y-1.5 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-extrabold text-gray-800">Auto-Filled Address Details (Editable)</span>
+                  {reverseLookupPending && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      Fetching...
+                    </span>
+                  )}
+                </div>
+                {reverseGeocodeFailed ? (
+                  <p className="text-[10px] text-amber-800 font-semibold">
+                    Coordinates saved ({customerLat.toFixed(4)}, {customerLng.toFixed(4)}). Automatic street lookup failed — enter your details below:
+                  </p>
+                ) : null}
+                <div className="grid grid-cols-2 gap-1.5">
+                  <input
+                    type="text"
+                    value={addrHouseNumber}
+                    onChange={e => updateStructuredField('house_number', e.target.value)}
+                    placeholder="House / Flat No."
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={6}
+                    value={addrPincode}
+                    onChange={e => updateStructuredField('pincode', e.target.value)}
+                    placeholder="PIN Code"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px] font-mono"
+                  />
+                  <input
+                    type="text"
+                    value={addrStreet}
+                    onChange={e => updateStructuredField('street', e.target.value)}
+                    placeholder="Building / Street"
+                    className="col-span-2 p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={addrLocality}
+                    onChange={e => updateStructuredField('locality', e.target.value)}
+                    placeholder="Area / Locality"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={landmark}
+                    onChange={e => updateStructuredField('landmark', e.target.value)}
+                    placeholder="Landmark (optional)"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={addrCity}
+                    onChange={e => updateStructuredField('city', e.target.value)}
+                    placeholder="Village / City"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={addrDistrict}
+                    onChange={e => updateStructuredField('district', e.target.value)}
+                    placeholder="District"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={addrState}
+                    onChange={e => updateStructuredField('state', e.target.value)}
+                    placeholder="State"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={addrCountry}
+                    onChange={e => updateStructuredField('country', e.target.value)}
+                    placeholder="Country"
+                    className="p-1.5 bg-white border border-gray-200 rounded-lg text-[11px]"
+                  />
+                </div>
+              </div>
+            )}
+
             <div className="flex gap-2">
               {hasUserMovedPin && (
                 <button
@@ -4337,6 +5008,17 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                     setCustomerLng(0);
                     setAreaLabel('Set Delivery Location');
                     setSelectedAreaMeta({});
+                    setAddrHouseNumber('');
+                    setAddrStreet('');
+                    setAddrLocality('');
+                    setAddrCity('');
+                    setAddrDistrict('');
+                    setAddrState('');
+                    setAddrPincode('');
+                    setAddrCountry('');
+                    setDeliveryAddress('');
+                    setLandmark('');
+                    setReverseGeocodeFailed(false);
                     setLocationStatus('default');
                     setLocationNotice(null);
                     setIsLocationModalOpen(false);

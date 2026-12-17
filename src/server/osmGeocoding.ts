@@ -8,6 +8,8 @@ export interface OsmSuggestion {
   lat: number;
   lng: number;
   category: string;
+  house_number?: string;
+  street?: string;
   landmark?: string;
   locality?: string;
   village?: string;
@@ -15,6 +17,7 @@ export interface OsmSuggestion {
   district?: string;
   state?: string;
   postcode?: string;
+  country?: string;
   distance_km: number | null;
   source: 'nominatim' | 'photon';
   is_nearby_fallback?: boolean;
@@ -25,6 +28,8 @@ export interface ReverseGeocodeResult {
   lng: number;
   display_name: string;
   formatted_address: string;
+  house_number?: string;
+  street?: string;
   landmark: string;
   locality?: string;
   village?: string;
@@ -32,6 +37,7 @@ export interface ReverseGeocodeResult {
   district?: string;
   state?: string;
   postcode?: string;
+  country?: string;
   source: 'nominatim' | 'photon' | 'coordinates';
   network_error?: boolean;
 }
@@ -58,8 +64,22 @@ function formatDistanceLabel(km: number): number {
   return Math.round(km * 10) / 10;
 }
 
-function buildCompactAddress(addr: Record<string, any> | undefined, fallbackName: string): {
+function normalizeReturnedPostcode(raw: unknown): string | undefined {
+  const s = String(raw || '').trim();
+  if (!s) return undefined;
+  const digits = s.replace(/\D/g, '');
+  if (/^\d{6}$/.test(digits)) return digits;
+  return s;
+}
+
+function buildCompactAddress(
+  addr: Record<string, any> | undefined,
+  fallbackName: string,
+  placeName?: string
+): {
   formatted: string;
+  house_number?: string;
+  street?: string;
   landmark: string;
   locality?: string;
   village?: string;
@@ -67,37 +87,75 @@ function buildCompactAddress(addr: Record<string, any> | undefined, fallbackName
   district?: string;
   state?: string;
   postcode?: string;
+  country?: string;
 } {
   if (!addr || typeof addr !== 'object') {
     return { formatted: fallbackName, landmark: '' };
   }
 
-  const poi =
+  const houseNumber = String(addr.house_number || '').trim() || undefined;
+  const building = String(addr.building || addr.house_name || '').trim();
+  const road = String(addr.road || addr.pedestrian || addr.footway || addr.path || addr.street || '').trim();
+  const streetParts: string[] = [];
+  for (const seg of [building, road]) {
+    if (seg && !streetParts.some(p => p.toLowerCase() === seg.toLowerCase())) {
+      streetParts.push(seg);
+    }
+  }
+  const street = streetParts.join(', ') || undefined;
+
+  const poi = String(
     addr.amenity ||
-    addr.shop ||
-    addr.building ||
-    addr.place_of_worship ||
-    addr.historic ||
-    addr.tourism ||
-    '';
-  const road = addr.road || addr.pedestrian || addr.footway || addr.path || '';
+      addr.shop ||
+      addr.place_of_worship ||
+      addr.historic ||
+      addr.tourism ||
+      addr.leisure ||
+      addr.office ||
+      ''
+  ).trim();
+
   const localityRaw = String(
     addr.neighbourhood ||
       addr.suburb ||
       addr.quarter ||
       addr.residential ||
       addr.locality ||
+      addr.city_district ||
       ''
   ).trim();
   const villageRaw = String(addr.village || addr.hamlet || '').trim();
-  const area = localityRaw || villageRaw;
-  const town = String(addr.city || addr.town || addr.municipality || addr.village || addr.county || '').trim();
+  const cityRaw = String(addr.city || addr.town || addr.municipality || villageRaw || '').trim();
   const district = String(addr.state_district || addr.county || '').trim();
   const state = String(addr.state || '').trim();
-  const postcode = addr.postcode ? String(addr.postcode).trim() : undefined;
+  const postcode = normalizeReturnedPostcode(addr.postcode);
+  const country = String(addr.country || '').trim();
+
+  // Only treat placeName as landmark when it is a genuine POI/named feature, not a repetition of city/district/state/road
+  const cleanPlaceName = String(placeName || '').trim();
+  const structuralValues = new Set(
+    [houseNumber, building, road, localityRaw, villageRaw, cityRaw, district, state, postcode, country]
+      .filter((v): v is string => Boolean(v))
+      .map(v => v.toLowerCase())
+  );
+  const derivedLandmark =
+    poi ||
+    (cleanPlaceName && !structuralValues.has(cleanPlaceName.toLowerCase()) ? cleanPlaceName : '') ||
+    building;
 
   const parts: string[] = [];
-  for (const part of [poi, road, area, town, district && district !== town ? district : '', state, postcode]) {
+  for (const part of [
+    houseNumber,
+    street,
+    poi && !streetParts.some(s => s.toLowerCase() === poi.toLowerCase()) ? poi : '',
+    localityRaw,
+    villageRaw,
+    cityRaw,
+    district && district.toLowerCase() !== cityRaw.toLowerCase() ? district : '',
+    state,
+    postcode,
+    country
+  ]) {
     const clean = typeof part === 'string' ? part.trim() : '';
     if (clean && !parts.some(p => p.toLowerCase() === clean.toLowerCase())) {
       parts.push(clean);
@@ -105,16 +163,18 @@ function buildCompactAddress(addr: Record<string, any> | undefined, fallbackName
   }
 
   const formatted = parts.length > 0 ? parts.join(', ') : fallbackName;
-  const landmark = String(poi || road || area || town || '').trim();
   return {
     formatted,
-    landmark,
+    house_number: houseNumber,
+    street,
+    landmark: derivedLandmark.trim(),
     locality: localityRaw || undefined,
     village: villageRaw || undefined,
-    city: town || undefined,
+    city: cityRaw || undefined,
     district: district || undefined,
     state: state || undefined,
-    postcode
+    postcode,
+    country: country || undefined
   };
 }
 
@@ -180,26 +240,29 @@ function mapNominatimItem(
   const displayName = String(item?.display_name || '').trim();
   if (!displayName) return null;
 
-  const { formatted, landmark, locality, village, city, district, state, postcode } = buildCompactAddress(item?.address, displayName);
+  const parsed = buildCompactAddress(item?.address, displayName, item?.name);
   const parts = displayName.split(',').map((s: string) => s.trim()).filter(Boolean);
-  const title = String(item?.name || parts[0] || formatted).trim();
+  const title = String(item?.name || parts[0] || parsed.formatted).trim();
   const subtitleParts = parts.filter(p => p.toLowerCase() !== title.toLowerCase()).slice(0, 4);
 
   return {
     id: `nom-${item.osm_type || 'x'}-${item.osm_id || `${lat}-${lng}`}`,
     title,
-    subtitle: subtitleParts.join(', ') || formatted,
-    display_name: formatted,
+    subtitle: subtitleParts.join(', ') || parsed.formatted,
+    display_name: parsed.formatted,
     lat,
     lng,
     category: categorizeType(item?.class || item?.category, item?.type),
-    landmark: landmark || title,
-    locality,
-    village,
-    city,
-    district,
-    state,
-    postcode,
+    house_number: parsed.house_number,
+    street: parsed.street,
+    landmark: parsed.landmark,
+    locality: parsed.locality,
+    village: parsed.village,
+    city: parsed.city,
+    district: parsed.district,
+    state: parsed.state,
+    postcode: parsed.postcode,
+    country: parsed.country,
     distance_km: dist,
     source: 'nominatim',
     is_nearby_fallback: isNearbyFallback
@@ -219,7 +282,8 @@ function mapPhotonFeature(
   if (!isValidCoordinate(lat, lng)) return null;
 
   const props = feature?.properties || {};
-  const country = String(props.country || '').toLowerCase();
+  const countryRaw = String(props.country || '').trim();
+  const country = countryRaw.toLowerCase();
   const countryCode = String(props.countrycode || '').toLowerCase();
   if (countryCode && countryCode !== 'in') return null;
   if (!countryCode && country && country !== 'india') return null;
@@ -232,22 +296,35 @@ function mapPhotonFeature(
   const name = String(props.name || props.street || props.locality || props.city || props.district || props.state || '').trim();
   if (!name) return null;
 
+  const house_number = String(props.housenumber || '').trim() || undefined;
+  const streetRaw = String(props.street || '').trim();
   const locality = String(props.locality || props.suburb || '').trim() || undefined;
   const village = props.osm_value === 'village' || props.osm_value === 'hamlet' ? String(props.name || '').trim() || undefined : undefined;
   const city = String(props.city || props.town || props.village || '').trim() || undefined;
   const district = String(props.district || props.county || '').trim() || undefined;
   const state = String(props.state || '').trim() || undefined;
-  const postcode = props.postcode ? String(props.postcode).trim() : undefined;
+  const postcode = normalizeReturnedPostcode(props.postcode);
+  const isPoiFeature = ['amenity', 'shop', 'tourism', 'historic', 'building', 'office'].includes(
+    String(props.osm_key || '').toLowerCase()
+  );
+  const street =
+    props.osm_key === 'building' && props.name && streetRaw && props.name.toLowerCase() !== streetRaw.toLowerCase()
+      ? `${props.name}, ${streetRaw}`
+      : streetRaw || undefined;
+  const landmark = isPoiFeature && props.name ? String(props.name).trim() : '';
 
   const addressParts: string[] = [];
   for (const field of [
-    props.name,
-    props.street,
+    house_number,
+    street,
+    isPoiFeature ? props.name : '',
     locality,
+    village,
     city,
     district && district !== city ? district : '',
     state,
-    postcode
+    postcode,
+    countryRaw
   ]) {
     const clean = typeof field === 'string' ? field.trim() : '';
     if (clean && !addressParts.some(p => p.toLowerCase() === clean.toLowerCase())) {
@@ -269,13 +346,16 @@ function mapPhotonFeature(
     lat,
     lng,
     category: categorizeType(props.osm_key, props.osm_value),
-    landmark: String(props.street || locality || name).trim(),
+    house_number,
+    street,
+    landmark,
     locality,
     village,
     city,
     district,
     state,
     postcode,
+    country: countryRaw || undefined,
     distance_km: dist,
     source: 'photon',
     is_nearby_fallback: isNearbyFallback
@@ -529,19 +609,22 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
   const nomData = nomRes.data;
   if (nomData && (nomData.display_name || nomData.address)) {
     const rawDisplay = String(nomData.display_name || '').trim();
-    const { formatted, landmark, locality, village, city, district, state, postcode } = buildCompactAddress(nomData.address, rawDisplay);
+    const parsed = buildCompactAddress(nomData.address, rawDisplay, nomData.name);
     const result: ReverseGeocodeResult = {
       lat: cleanLat,
       lng: cleanLng,
-      display_name: rawDisplay || formatted,
-      formatted_address: formatted,
-      landmark,
-      locality,
-      village,
-      city,
-      district,
-      state,
-      postcode,
+      display_name: rawDisplay || parsed.formatted,
+      formatted_address: parsed.formatted,
+      house_number: parsed.house_number,
+      street: parsed.street,
+      landmark: parsed.landmark,
+      locality: parsed.locality,
+      village: parsed.village,
+      city: parsed.city,
+      district: parsed.district,
+      state: parsed.state,
+      postcode: parsed.postcode,
+      country: parsed.country,
       source: 'nominatim'
     };
     reverseCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, value: result });
@@ -559,13 +642,16 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
         lng: cleanLng,
         display_name: mapped.display_name,
         formatted_address: mapped.display_name,
-        landmark: mapped.landmark || mapped.title,
+        house_number: mapped.house_number,
+        street: mapped.street,
+        landmark: mapped.landmark || '',
         locality: mapped.locality,
         village: mapped.village,
         city: mapped.city,
         district: mapped.district,
         state: mapped.state,
         postcode: mapped.postcode,
+        country: mapped.country,
         source: 'photon'
       };
       reverseCache.set(cacheKey, { expiresAt: Date.now() + CACHE_TTL_MS, value: result });
@@ -573,11 +659,12 @@ export async function reverseGeocodeOsm(lat: number, lng: number): Promise<Rever
     }
   }
 
+  // Never stuff raw coordinates into formatted_address as if they were a complete street address
   return {
     lat: cleanLat,
     lng: cleanLng,
-    display_name: `Pinned Location (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}), India`,
-    formatted_address: `Pinned Location (${cleanLat.toFixed(4)}, ${cleanLng.toFixed(4)}), India`,
+    display_name: '',
+    formatted_address: '',
     landmark: '',
     source: 'coordinates',
     network_error: !nomRes.ok && !photonRes.ok

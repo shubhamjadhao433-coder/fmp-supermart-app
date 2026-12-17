@@ -694,7 +694,10 @@ app.post('/api/auth/login', authLoginLimiter, async (req: Request, res: Response
       address: matchedUser.address,
       landmark: matchedUser.landmark,
       city: matchedUser.city || '',
-      pincode: matchedUser.pincode || ''
+      pincode: matchedUser.pincode || '',
+      address_details: matchedUser.address_details || null,
+      lat: typeof matchedUser.lat === 'number' ? matchedUser.lat : null,
+      lng: typeof matchedUser.lng === 'number' ? matchedUser.lng : null
     };
 
     const token = generateToken({ ...matchedUser, ...userPayload } as any);
@@ -849,6 +852,39 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) 
   res.json({ user: req.user });
 });
 
+function sanitizeAddressDetails(raw: unknown): Record<string, string> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const input = raw as Record<string, unknown>;
+  const pick = (key: string, maxLen = 120): string | undefined => {
+    const val = typeof input[key] === 'string' ? input[key].trim().slice(0, maxLen) : '';
+    return val || undefined;
+  };
+  const out: Record<string, string> = {};
+  const house_number = pick('house_number', 60);
+  const street = pick('street', 160);
+  const locality = pick('locality', 120);
+  const landmark = pick('landmark', 120);
+  const village = pick('village', 100);
+  const city = pick('city', 100);
+  const district = pick('district', 100);
+  const state = pick('state', 100);
+  const country = pick('country', 80);
+  const rawPin = typeof input.pincode === 'string' ? input.pincode.trim().replace(/\D/g, '').slice(0, 6) : '';
+
+  if (house_number) out.house_number = house_number;
+  if (street) out.street = street;
+  if (locality) out.locality = locality;
+  if (landmark) out.landmark = landmark;
+  if (village) out.village = village;
+  if (city) out.city = city;
+  if (district) out.district = district;
+  if (state) out.state = state;
+  if (rawPin && /^\d{6}$/.test(rawPin)) out.pincode = rawPin;
+  if (country) out.country = country;
+
+  return Object.keys(out).length > 0 ? out : null;
+}
+
 app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
     if (
@@ -860,11 +896,16 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res:
       });
     }
 
-    const { name, address, landmark, email, city, pincode } = req.body;
+    const { name, address, landmark, email, city, pincode, address_details, lat, lng } = req.body;
     const cleanName = name !== undefined ? String(name).trim() : undefined;
     const cleanAddress = address !== undefined ? String(address).trim() : undefined;
     const cleanEmail = email !== undefined ? String(email).trim() : undefined;
     const cleanPincode = pincode !== undefined ? String(pincode).trim() : undefined;
+    const cleanAddressDetails = address_details !== undefined ? sanitizeAddressDetails(address_details) : undefined;
+    const numLat = lat !== undefined && lat !== null && lat !== '' ? Number(lat) : undefined;
+    const numLng = lng !== undefined && lng !== null && lng !== '' ? Number(lng) : undefined;
+    const hasCoords = numLat !== undefined && numLng !== undefined && isValidCoordinate(numLat, numLng);
+
     if (cleanName !== undefined && cleanName.length < 2) {
       return res.status(400).json({ error: 'Name must be at least 2 characters long.' });
     }
@@ -884,7 +925,9 @@ app.put('/api/auth/profile', requireAuth, async (req: AuthenticatedRequest, res:
       ...(landmark !== undefined ? { landmark: landmark ? String(landmark).trim() : null } : {}),
       ...(cleanEmail !== undefined ? { email: cleanEmail || null } : {}),
       ...(city !== undefined ? { city: String(city).trim() } : {}),
-      ...(cleanPincode !== undefined ? { pincode: cleanPincode } : {})
+      ...(cleanPincode !== undefined ? { pincode: cleanPincode } : {}),
+      ...(cleanAddressDetails !== undefined ? { address_details: cleanAddressDetails } : {}),
+      ...(hasCoords ? { lat: numLat, lng: numLng } : {})
     });
 
     if (!updatedUser) {
@@ -913,7 +956,7 @@ app.get('/api/addresses', requireAuth, async (req: AuthenticatedRequest, res: Re
 
 app.post('/api/addresses', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { label, recipient_name, phone, address, landmark, pincode, lat, lng, is_default } = req.body;
+    const { label, recipient_name, phone, address, landmark, pincode, address_details, lat, lng, is_default } = req.body;
     const cleanAddress = String(address || '').trim();
     if (cleanAddress.length < 5) {
       return res.status(400).json({ error: 'Please enter a complete delivery address (at least 5 characters).' });
@@ -937,6 +980,7 @@ app.post('/api/addresses', requireAuth, async (req: AuthenticatedRequest, res: R
       address: cleanAddress,
       landmark: landmark ? String(landmark).trim() : '',
       pincode: cleanPincode,
+      address_details: sanitizeAddressDetails(address_details),
       lat: hasCoords ? numLat : null,
       lng: hasCoords ? numLng : null,
       is_default: Boolean(is_default)
@@ -1892,6 +1936,7 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
       delivery_address,
       landmark,
       pincode,
+      address_details,
       tip_amount,
       delivery_type,
       scheduled_date,
@@ -2064,6 +2109,7 @@ app.post('/api/orders', orderCreateLimiter, requireAuth, async (req: Authenticat
         address,
         landmark: landmark || '',
         pincode: cleanPincode,
+        addressDetails: sanitizeAddressDetails(address_details),
         deliveryType: resolvedDeliveryType,
         scheduledDate: cleanScheduledDate,
         timeSlot: cleanTimeSlot,

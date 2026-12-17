@@ -1066,6 +1066,113 @@ async function main() {
       assert.strictEqual(failCountB, 1, `Expected 1 rejection out of 3x2-unit race on stock=5, got ${failCountB}`);
       assert.strictEqual((await productsRepo.findById(raceProductBId))?.stock, 1, 'Remaining stock after 2x2-unit wins must be 1');
     });
+
+    // 12. Structured GPS Address Persistence, Coordinate Separation, Reverse Geocode Validation & PWA Asset Integrity
+    await test('Structured address_details & separate lat/lng persistence + reverse-geocode validation + zero ZIP/APK', async () => {
+      // Invalid coordinates must be rejected cleanly with HTTP 400
+      const badRevRes = await fetch(`${baseUrl}/api/locations/reverse?lat=999&lng=77.48`);
+      assert.strictEqual(badRevRes.status, 400, 'Invalid coordinates to /api/locations/reverse must return 400');
+
+      const sampleDetails = {
+        house_number: 'Flat 204',
+        street: 'Station Road',
+        locality: 'Teachers Colony',
+        landmark: 'Near Water Tank',
+        village: '',
+        city: 'Karanja Lad',
+        district: 'Washim',
+        state: 'Maharashtra',
+        pincode: '444105',
+        country: 'India'
+      };
+
+      // Profile save preserves structured address_details + separate lat/lng
+      const profUpdRes = await fetch(`${baseUrl}/api/auth/profile`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          name: 'Structured Test Customer',
+          address: 'Flat 204, Station Road, Teachers Colony, Karanja Lad, Washim, Maharashtra 444105, India',
+          landmark: 'Near Water Tank',
+          city: 'Karanja Lad',
+          pincode: '444105',
+          address_details: sampleDetails,
+          lat: 20.4841,
+          lng: 77.4879
+        })
+      });
+      assert.strictEqual(profUpdRes.status, 200);
+      const profData = await profUpdRes.json();
+      assert.strictEqual(profData.user.address_details?.house_number, 'Flat 204');
+      assert.strictEqual(profData.user.address_details?.district, 'Washim');
+      assert.strictEqual(profData.user.address_details?.country, 'India');
+      assert.strictEqual(profData.user.lat, 20.4841);
+      assert.strictEqual(profData.user.lng, 77.4879);
+
+      // Saved Address persists structured address_details + separate lat/lng
+      const saveAddrRes = await fetch(`${baseUrl}/api/addresses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          label: 'Home',
+          recipient_name: 'Structured Test Customer',
+          phone: customerPhone,
+          address: 'Flat 204, Station Road, Teachers Colony, Karanja Lad, Washim, Maharashtra 444105, India',
+          landmark: 'Near Water Tank',
+          pincode: '444105',
+          address_details: sampleDetails,
+          lat: 20.4841,
+          lng: 77.4879,
+          is_default: true
+        })
+      });
+      assert.strictEqual(saveAddrRes.status, 201);
+      const savedAddr = await saveAddrRes.json();
+      assert.strictEqual(savedAddr.address_details?.street, 'Station Road');
+      assert.strictEqual(savedAddr.address_details?.pincode, '444105');
+      assert.strictEqual(savedAddr.lat, 20.4841);
+      assert.strictEqual(savedAddr.lng, 77.4879);
+
+      // Order persists structured address_details + separate coordinates
+      const structOrderRes = await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          payment_mode: 'COD',
+          idempotency_key: `struct_addr_${suffix}`,
+          items: [{ product_id: raceProductAId, quantity: 1 }],
+          delivery_address: 'Flat 204, Station Road, Teachers Colony, Karanja Lad, Washim, Maharashtra 444105, India',
+          landmark: 'Near Water Tank',
+          pincode: '444105',
+          address_details: sampleDetails,
+          customer_lat: 20.4841,
+          customer_lng: 77.4879
+        })
+      });
+      assert.strictEqual(structOrderRes.status, 201);
+      const structOrder = (await structOrderRes.json()).order;
+      assert.strictEqual(structOrder.address_details?.house_number, 'Flat 204');
+      assert.strictEqual(structOrder.address_details?.country, 'India');
+      assert.strictEqual(structOrder.customer_lat, 20.4841);
+      assert.strictEqual(structOrder.customer_lng, 77.4879);
+
+      // Verify zero .zip or .apk files exist in public/
+      const publicDir = path.resolve(process.cwd(), 'public');
+      const walkPublic = (dir: string): string[] => {
+        if (!fs.existsSync(dir)) return [];
+        const entries = fs.readdirSync(dir, { withFileTypes: true });
+        return entries.flatMap(e => {
+          const full = path.join(dir, e.name);
+          return e.isDirectory() ? walkPublic(full) : [full];
+        });
+      };
+      const publicFiles = walkPublic(publicDir);
+      assert.strictEqual(
+        publicFiles.some(f => f.endsWith('.zip') || f.endsWith('.apk')),
+        false,
+        'public/ must never ship any .zip or .apk download file'
+      );
+    });
   } finally {
     // Cleanup synthetic test records/settings so existing database stays clean
     try {

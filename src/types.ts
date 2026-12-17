@@ -1,5 +1,18 @@
 export type UserRole = 'customer' | 'admin' | 'rider';
 
+export interface StructuredAddressDetails {
+  house_number?: string;
+  street?: string;
+  locality?: string;
+  landmark?: string;
+  village?: string;
+  city?: string;
+  district?: string;
+  state?: string;
+  pincode?: string;
+  country?: string;
+}
+
 export interface User {
   id: number;
   phone: string;
@@ -10,6 +23,9 @@ export interface User {
   landmark?: string;
   city?: string;
   pincode?: string;
+  address_details?: StructuredAddressDetails | null;
+  lat?: number | null;
+  lng?: number | null;
   is_active?: boolean;
   created_at?: string;
 }
@@ -118,6 +134,7 @@ export interface Order {
   delivery_address: string;
   landmark?: string;
   pincode?: string;
+  address_details?: StructuredAddressDetails | null;
   subtotal: number | string;
   regular_subtotal?: number | string;
   total_savings?: number | string;
@@ -167,6 +184,7 @@ export interface SavedAddress {
   address: string;
   landmark?: string;
   pincode?: string;
+  address_details?: StructuredAddressDetails | null;
   lat?: number | null;
   lng?: number | null;
   is_default?: boolean;
@@ -442,6 +460,8 @@ export interface OsmLocationSuggestion {
   lat: number;
   lng: number;
   category: string;
+  house_number?: string;
+  street?: string;
   landmark?: string;
   locality?: string;
   village?: string;
@@ -449,6 +469,7 @@ export interface OsmLocationSuggestion {
   district?: string;
   state?: string;
   postcode?: string;
+  country?: string;
   distance_km: number | null;
   source: 'nominatim' | 'photon' | 'indiapost';
   is_nearby_fallback?: boolean;
@@ -459,6 +480,8 @@ export interface ReverseGeocodeResponse {
   lng: number;
   display_name: string;
   formatted_address: string;
+  house_number?: string;
+  street?: string;
   landmark: string;
   locality?: string;
   village?: string;
@@ -466,6 +489,7 @@ export interface ReverseGeocodeResponse {
   district?: string;
   state?: string;
   postcode?: string;
+  country?: string;
   source: 'nominatim' | 'photon' | 'coordinates';
   network_error?: boolean;
 }
