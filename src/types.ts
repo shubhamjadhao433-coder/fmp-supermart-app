@@ -355,7 +355,6 @@ export interface DeliverySettings {
   default_delivery_fee: number;
   handling_fee: number;
   min_order_amount: number;
-  free_delivery_threshold: number;
   max_delivery_distance_km: number;
   delivery_pricing_mode: 'slabs' | 'per_km';
   per_km_rate: number;
@@ -376,8 +375,6 @@ export interface DeliveryQuote {
   delivery_fee: number;
   handling_fee: number;
   min_order_amount: number;
-  free_delivery_threshold: number;
-  free_delivery_applied: boolean;
   max_delivery_distance_km: number;
   pricing_mode: 'slabs' | 'per_km';
   matched_slab_label?: string;

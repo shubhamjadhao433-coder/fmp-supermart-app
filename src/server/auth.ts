@@ -192,12 +192,7 @@ export async function logAudit(
   }
 }
 
-// Cryptographically random 6-digit pickup verification code
-export function generatePickupCode(): string {
-  return crypto.randomInt(100000, 1000000).toString();
-}
-
-// Cryptographically random 4-digit OTP helper (retained only for module compatibility)
+// Cryptographically random 4-digit delivery verification OTP
 export function generateDeliveryOTP(): string {
   return crypto.randomInt(1000, 10000).toString();
 }

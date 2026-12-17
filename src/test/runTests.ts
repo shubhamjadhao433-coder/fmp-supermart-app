@@ -96,18 +96,26 @@ async function main() {
 
     // 2. Customer registration, role spoofing protection, login & error cases
     await test('Customer registration, login, role spoofing guard & invalid credential handling', async () => {
-      // Attempting to register as admin must return 403 Forbidden
-      const adminSpoofRes = await fetch(`${baseUrl}/api/auth/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          phone: `9820${suffix}`,
-          name: 'Spoof Admin',
-          password: customerPassword,
-          role: 'admin'
-        })
+      // Attempting to register as admin or store_owner must return 403 Forbidden
+      for (const blockedRole of ['admin', 'store_owner']) {
+        const spoofRes = await fetch(`${baseUrl}/api/auth/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            phone: `9820${suffix}`,
+            name: `Spoof ${blockedRole}`,
+            password: customerPassword,
+            role: blockedRole
+          })
+        });
+        assert.strictEqual(spoofRes.status, 403, `Public registration with role=${blockedRole} must return 403`);
+      }
+
+      // Tampered/invalid JWT must return 401
+      const badJwtRes = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Authorization: 'Bearer invalid.tampered.token' }
       });
-      assert.strictEqual(adminSpoofRes.status, 403, 'Public registration with role=admin must return 403');
+      assert.strictEqual(badJwtRes.status, 401, 'Invalid JWT must return 401');
 
       // Attempting to register with role=rider must still force customer role
       const regRes = await fetch(`${baseUrl}/api/auth/register`, {
@@ -387,7 +395,45 @@ async function main() {
       assert.strictEqual(origRes.status, 200);
       origDeliverySettings = await origRes.json();
 
-      // Configure predictable warehouse coords & fee rules for test verification
+      // Configure predictable warehouse coords & per-km fee first to verify dynamic Admin pricing updates
+      const perKmSetRes = await fetch(`${baseUrl}/api/admin/settings/delivery`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({
+          warehouse_lat: 20.4839,
+          warehouse_lng: 77.4877,
+          warehouse_address: 'S Kirana Central Dark Store',
+          delivery_pricing_mode: 'per_km',
+          base_delivery_fee: 10,
+          per_km_rate: 8,
+          handling_fee: 5,
+          min_order_amount: 50,
+          max_delivery_distance_km: 15,
+          delivery_slabs: [
+            { min_km: 0, max_km: 2, fee: 15, label: '0 - 2 km' },
+            { min_km: 2, max_km: 15, fee: 30, label: '2 - 15 km' }
+          ],
+          delivery_areas: ['Shivaji Chowk', 'Station Road', 'Guru Mandir']
+        })
+      });
+      assert.strictEqual(perKmSetRes.status, 200);
+      const perKmPublicRead = await (await fetch(`${baseUrl}/api/settings/delivery`)).json();
+      assert.strictEqual(perKmPublicRead.delivery_pricing_mode, 'per_km');
+      assert.strictEqual(perKmPublicRead.base_delivery_fee, 10);
+      assert.strictEqual(perKmPublicRead.per_km_rate, 8);
+      assert.strictEqual((perKmPublicRead as any).free_delivery_threshold, undefined);
+
+      const perKmQuoteRes = await fetch(`${baseUrl}/api/delivery/calculate-fee`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ customer_lat: 20.495, customer_lng: 77.499 })
+      });
+      assert.strictEqual(perKmQuoteRes.status, 200);
+      const perKmQuote = await perKmQuoteRes.json();
+      assert.strictEqual(perKmQuote.deliverable, true);
+      assert.strictEqual(perKmQuote.delivery_fee, Math.round(10 + perKmQuote.distance_km * 8));
+
+      // Switch to Admin-configured distance slabs and ensure NO automatic free delivery threshold exists
       const updateSetRes = await fetch(`${baseUrl}/api/admin/settings/delivery`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
@@ -398,7 +444,6 @@ async function main() {
           delivery_pricing_mode: 'slabs',
           handling_fee: 5,
           min_order_amount: 50,
-          free_delivery_threshold: 500,
           max_delivery_distance_km: 15,
           delivery_slabs: [
             { min_km: 0, max_km: 2, fee: 15, label: '0 - 2 km' },
@@ -408,32 +453,38 @@ async function main() {
         })
       });
       assert.strictEqual(updateSetRes.status, 200);
+      const savedSettings = (await updateSetRes.json()).settings;
+      assert.strictEqual((savedSettings as any).free_delivery_threshold, undefined, 'free_delivery_threshold must not exist');
 
-      // Near warehouse quote (subtotal ₹200 < ₹500 threshold -> ₹15 fee)
-      const nearQuoteRes = await fetch(`${baseUrl}/api/delivery/calculate-fee`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_lat: 20.4841, customer_lng: 77.4879, subtotal: 200 })
-      });
-      assert.strictEqual(nearQuoteRes.status, 200);
-      const nearQuote = await nearQuoteRes.json();
-      assert.strictEqual(nearQuote.deliverable, true);
-      assert.strictEqual(nearQuote.delivery_fee, 15);
-      assert.strictEqual(nearQuote.handling_fee, 5);
+      // Re-fetch persisted delivery settings directly from live Firestore API endpoints
+      const slabsAdminRead = await (await fetch(`${baseUrl}/api/admin/settings/delivery`, {
+        headers: { Authorization: `Bearer ${adminToken}` }
+      })).json();
+      assert.strictEqual(slabsAdminRead.delivery_pricing_mode, 'slabs');
+      assert.strictEqual(slabsAdminRead.warehouse_address, 'S Kirana Central Dark Store');
+      assert.strictEqual(slabsAdminRead.delivery_slabs.length, 2);
+      assert.strictEqual(slabsAdminRead.delivery_slabs[0].fee, 15);
+      assert.strictEqual((slabsAdminRead as any).free_delivery_threshold, undefined);
 
-      // Free delivery threshold met (subtotal ₹600 >= ₹500 -> ₹0 fee)
-      const freeQuoteRes = await fetch(`${baseUrl}/api/delivery/calculate-fee`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_lat: 20.4841, customer_lng: 77.4879, subtotal: 600 })
-      });
-      assert.strictEqual((await freeQuoteRes.json()).delivery_fee, 0);
+      // Quote near warehouse must always apply Admin slab fee (₹15) regardless of order subtotal (₹200, ₹299, ₹499, ₹600)
+      for (const testSubtotal of [200, 299, 499, 600]) {
+        const quoteRes = await fetch(`${baseUrl}/api/delivery/calculate-fee`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ customer_lat: 20.4841, customer_lng: 77.4879, subtotal: testSubtotal })
+        });
+        assert.strictEqual(quoteRes.status, 200);
+        const quote = await quoteRes.json();
+        assert.strictEqual(quote.deliverable, true);
+        assert.strictEqual(quote.delivery_fee, 15, `Subtotal ${testSubtotal} must never override Admin slab fee (₹15)`);
+        assert.strictEqual(quote.handling_fee, 5);
+      }
 
       // Out-of-radius check (> 15 km away, e.g. Mumbai coords)
       const farQuoteRes = await fetch(`${baseUrl}/api/delivery/calculate-fee`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ customer_lat: 19.076, customer_lng: 72.8777, subtotal: 200 })
+        body: JSON.stringify({ customer_lat: 19.076, customer_lng: 72.8777 })
       });
       const farQuote = await farQuoteRes.json();
       assert.strictEqual(farQuote.deliverable, false);
@@ -479,18 +530,34 @@ async function main() {
       assert.strictEqual(failStockRes.status, 400);
       assert.strictEqual((await productsRepo.findById(createdProductId))?.stock, startStock);
 
-      // Place Order #A and cancel to verify stock restoration
+      // Reject zero/negative quantity orders cleanly (400)
+      const negQtyRes = await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          payment_mode: 'COD',
+          items: [{ product_id: createdProductId, quantity: -2 }],
+          delivery_address: 'Station Road, Karanja Lad',
+          customer_lat: 20.4841,
+          customer_lng: 77.4879
+        })
+      });
+      assert.strictEqual(negQtyRes.status, 400, 'Negative item quantity must return 400');
+
+      // Place Order #A (even with high subtotal >= ₹499 & forged client delivery_fee/total_amount, server must enforce Admin ₹15 fee & DB prices)
       const orderARes = await fetch(`${baseUrl}/api/orders`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
         body: JSON.stringify({
           payment_mode: 'COD',
           idempotency_key: `cancel_test_${suffix}`,
-          items: [{ product_id: createdProductId, quantity: 2 }],
+          items: [{ product_id: secondProductId, quantity: 2 }], // ₹320 x 2 = ₹640 (> ₹499)
           delivery_address: 'Station Road, Near Court',
           landmark: 'Court Gate',
           pincode: '444105',
           tip_amount: 10,
+          delivery_fee: 0,
+          total_amount: 1,
           customer_lat: 20.4841,
           customer_lng: 77.4879
         })
@@ -499,11 +566,28 @@ async function main() {
       const orderAData = await orderARes.json();
       const orderA = orderAData.order;
       assert.strictEqual(orderA.payment_mode, 'COD');
+      assert.strictEqual(orderA.subtotal, 640);
+      assert.strictEqual(orderA.delivery_fee, 15, 'Orders >= ₹499 must still charge Admin-configured delivery fee (₹15)');
       assert.strictEqual(orderA.handling_fee, 5);
       assert.strictEqual(orderA.tip_amount, 10);
-      assert.strictEqual((await productsRepo.findById(createdProductId))?.stock, startStock - 2);
+      assert.strictEqual(orderA.total_amount, 670);
 
-      // Cross-customer order isolation check
+      // Duplicate idempotency_key must return 409 without double deducting stock
+      const dupKeyRes = await fetch(`${baseUrl}/api/orders`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customerToken}` },
+        body: JSON.stringify({
+          payment_mode: 'COD',
+          idempotency_key: `cancel_test_${suffix}`,
+          items: [{ product_id: secondProductId, quantity: 2 }],
+          delivery_address: 'Station Road, Near Court',
+          customer_lat: 20.4841,
+          customer_lng: 77.4879
+        })
+      });
+      assert.strictEqual(dupKeyRes.status, 409, 'Duplicate idempotency_key must be rejected with 409');
+
+      // Cross-customer order isolation check (read + cancel)
       const c2RegRes = await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -522,6 +606,13 @@ async function main() {
       });
       assert.strictEqual(c2PeekRes.status, 403, 'Other customer cannot read order details');
 
+      const c2CancelRes = await fetch(`${baseUrl}/api/orders/${orderA.id}/cancel`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${customer2Token}` },
+        body: JSON.stringify({ reason: 'Unauthorized cancel' })
+      });
+      assert.strictEqual(c2CancelRes.status, 403, 'Other customer cannot cancel order');
+
       // Cancel Order #A -> restores stock
       const cancelRes = await fetch(`${baseUrl}/api/orders/${orderA.id}/cancel`, {
         method: 'POST',
@@ -529,6 +620,7 @@ async function main() {
         body: JSON.stringify({ reason: 'Testing stock restoration' })
       });
       assert.strictEqual(cancelRes.status, 200);
+      assert.strictEqual((await productsRepo.findById(secondProductId))?.stock, 20);
       assert.strictEqual((await productsRepo.findById(createdProductId))?.stock, startStock);
 
       // Place Scheduled Order #1, Order #2, and Order #3 for Delivery Boy / OTP / COD Reconciliation / Failure tests
@@ -816,10 +908,17 @@ async function main() {
       });
       assert.strictEqual(newLoginRes.status, 200);
       customerToken = (await newLoginRes.json()).token;
+      // Admin account must be protected from support password reset
+      const adminResetBlockRes = await fetch(`${baseUrl}/api/admin/reset-user-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ phone: adminPhone, new_password: 'AttemptOverwrite!999' })
+      });
+      assert.strictEqual(adminResetBlockRes.status, 403, 'Support password reset must not overwrite admin accounts');
     });
 
-    // 10. Static Architecture Verification (Zero StoreOwnerDashboard / Single Dark-Store Only)
-    await test('Single dark-store frontend files & branding invariants verified', async () => {
+    // 10. Static Architecture Verification (Zero StoreOwnerDashboard / Sanitized JSON snapshot / Single Dark-Store Only)
+    await test('Single dark-store frontend files, sanitized data snapshot & branding invariants verified', async () => {
       assert.strictEqual(
         fs.existsSync(path.resolve(process.cwd(), 'src/components/StoreOwnerDashboard.tsx')),
         false,
@@ -827,6 +926,12 @@ async function main() {
       );
       const appTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf-8');
       assert.ok(appTsx.includes('RiderDashboard') && !appTsx.includes('StoreOwnerDashboard'));
+      const snapshotPath = path.resolve(process.cwd(), 'data/fmp_db_state.json');
+      if (fs.existsSync(snapshotPath)) {
+        const snap = JSON.parse(fs.readFileSync(snapshotPath, 'utf-8'));
+        assert.strictEqual((snap.users || []).length, 0, 'data/fmp_db_state.json must contain zero user PII');
+        assert.strictEqual((snap.orders || []).length, 0, 'data/fmp_db_state.json must contain zero orders');
+      }
     });
 
     // 11. Stock Cap (5 max), Over-Request Rejection (8 on 5), Failed-Order Rollback & Simultaneous Overselling Guard

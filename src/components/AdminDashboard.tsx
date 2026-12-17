@@ -134,7 +134,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     default_delivery_fee: 25,
     handling_fee: 0,
     min_order_amount: 99,
-    free_delivery_threshold: 499,
     max_delivery_distance_km: 15,
     delivery_pricing_mode: 'slabs',
     per_km_rate: 8,
@@ -2109,16 +2108,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     min="0"
                     value={deliverySettings.min_order_amount}
                     onChange={e => setDeliverySettings({ ...deliverySettings, min_order_amount: Number(e.target.value) })}
-                    className="w-full p-2 bg-gray-50 border border-gray-200 rounded-xl font-bold"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-bold text-gray-600 mb-1">Free Delivery ≥ (₹)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    value={deliverySettings.free_delivery_threshold}
-                    onChange={e => setDeliverySettings({ ...deliverySettings, free_delivery_threshold: Number(e.target.value) })}
                     className="w-full p-2 bg-gray-50 border border-gray-200 rounded-xl font-bold"
                   />
                 </div>

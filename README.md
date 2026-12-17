@@ -8,7 +8,7 @@
 
 - **Single Dark-Store Grocery Model**: Centralized catalog, inventory, and fulfillment with Cash on Delivery (COD) checkout.
 - **Quantity-Slab & Packaging Pricing**: Supports retail and bulk slab discounts across `loose` (weight/kg) and `packaged` (unit) items (`src/shared/quantityPricing.ts`).
-- **Location & Delivery Fee Slabs**: Interactive OpenStreetMap (Leaflet) pinning, distance calculation, store delivery radius enforcement, and tiered delivery fee slabs.
+- **Location & Admin-Controlled Delivery Fees**: Interactive OpenStreetMap (Leaflet) pinning, distance calculation, store delivery radius enforcement, and Admin-configured distance slabs or per-KM fees (with no automatic free-delivery threshold).
 - **Instant & Scheduled Delivery Slots**: Atomic scheduled slot capacity reservations (`slot_bookings`) with automatic capacity release on cancellation.
 - **Atomic Firestore Transactions**: Prevents overselling under concurrent checkouts, aborts all writes on insufficient stock or validation failures, and restores stock on cancellation.
 - **OTP-Verified Fulfillment & COD Settlement**: Mandatory 4-digit customer OTP delivery verification with brute-force lockout protection and rider COD collection reconciliation.

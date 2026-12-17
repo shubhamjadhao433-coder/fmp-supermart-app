@@ -247,10 +247,10 @@ export const api = {
       body: JSON.stringify(payload)
     }),
 
-  calculateDeliveryFee: (customer_lat: number, customer_lng: number, subtotal?: number): Promise<DeliveryQuote> =>
+  calculateDeliveryFee: (customer_lat: number, customer_lng: number): Promise<DeliveryQuote> =>
     fetchWithAuth('/api/delivery/calculate-fee', {
       method: 'POST',
-      body: JSON.stringify({ customer_lat, customer_lng, ...(typeof subtotal === 'number' ? { subtotal } : {}) })
+      body: JSON.stringify({ customer_lat, customer_lng })
     }),
 
   getDeliverySlots: (): Promise<DeliverySlot[]> => fetchWithAuth('/api/delivery-slots'),

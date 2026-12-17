@@ -565,9 +565,9 @@ app.post('/api/auth/register', authRegisterLimiter, async (req: Request, res: Re
   try {
     const { phone, name, email, password, address, landmark, city, pincode, role } = req.body;
 
-    if (role !== undefined && ['admin', 'super_admin', 'superadmin'].includes(String(role).trim().toLowerCase())) {
+    if (role !== undefined && ['admin', 'super_admin', 'superadmin', 'store_owner', 'staff'].includes(String(role).trim().toLowerCase())) {
       return res.status(403).json({
-        error: 'Forbidden: Admin accounts cannot be created through public registration.'
+        error: 'Forbidden: Privileged or unsupported roles cannot be created through public registration.'
       });
     }
 
@@ -1008,7 +1008,6 @@ app.put('/api/admin/settings/delivery', requireAuth, requireRole(['admin']), asy
       default_delivery_fee,
       handling_fee,
       min_order_amount,
-      free_delivery_threshold,
       max_delivery_distance_km,
       delivery_pricing_mode,
       per_km_rate,
@@ -1062,7 +1061,6 @@ app.put('/api/admin/settings/delivery', requireAuth, requireRole(['admin']), asy
     const nextDefaultFee = nonNeg(default_delivery_fee, 'Default delivery fee');
     const nextBaseFee = nonNeg(base_delivery_fee, 'Base delivery fee');
     const nextPerKmRate = nonNeg(per_km_rate, 'Per-km rate');
-    const nextFreeThreshold = nonNeg(free_delivery_threshold, 'Free delivery threshold');
     const nextMaxDist = nonNeg(max_delivery_distance_km, 'Max delivery distance');
     const nextMinOrder = nonNeg(min_order_amount, 'Minimum order amount');
     const nextHandlingFee = nonNeg(handling_fee, 'Handling fee');
@@ -1088,7 +1086,6 @@ app.put('/api/admin/settings/delivery', requireAuth, requireRole(['admin']), asy
       ...(nextDefaultFee !== undefined ? { default_delivery_fee: nextDefaultFee } : {}),
       ...(nextBaseFee !== undefined ? { base_delivery_fee: nextBaseFee } : {}),
       ...(nextPerKmRate !== undefined ? { per_km_rate: nextPerKmRate } : {}),
-      ...(nextFreeThreshold !== undefined ? { free_delivery_threshold: nextFreeThreshold } : {}),
       ...(nextMaxDist !== undefined ? { max_delivery_distance_km: nextMaxDist } : {}),
       ...(nextMinOrder !== undefined ? { min_order_amount: nextMinOrder } : {}),
       ...(nextHandlingFee !== undefined ? { handling_fee: nextHandlingFee } : {}),
@@ -1185,10 +1182,6 @@ app.post('/api/delivery/calculate-fee', async (req: Request, res: Response) => {
   try {
     const cLat = Number(req.body?.customer_lat);
     const cLng = Number(req.body?.customer_lng);
-    const subtotalRaw = req.body?.subtotal;
-    const subtotal = subtotalRaw !== undefined && subtotalRaw !== null && Number.isFinite(Number(subtotalRaw))
-      ? Number(subtotalRaw)
-      : undefined;
     if (!isValidCoordinate(cLat, cLng)) {
       return res.status(400).json({ error: 'Valid latitude and longitude coordinates are required.' });
     }
@@ -1197,12 +1190,7 @@ app.post('/api/delivery/calculate-fee', async (req: Request, res: Response) => {
     const road = await calculateRoadDistanceKm(settings.warehouse_lat, settings.warehouse_lng, cLat, cLng);
     const deliverable =
       settings.max_delivery_distance_km <= 0 || road.distance_km <= settings.max_delivery_distance_km;
-    const feeResult = calculateTieredDeliveryFee(road.distance_km, settings, subtotal);
-    const freeDeliveryApplied =
-      deliverable &&
-      settings.free_delivery_threshold > 0 &&
-      typeof subtotal === 'number' &&
-      subtotal >= settings.free_delivery_threshold;
+    const feeResult = calculateTieredDeliveryFee(road.distance_km, settings);
 
     res.json({
       deliverable,
@@ -1212,8 +1200,6 @@ app.post('/api/delivery/calculate-fee', async (req: Request, res: Response) => {
       delivery_fee: deliverable ? feeResult.delivery_fee : 0,
       handling_fee: Math.max(0, Number(settings.handling_fee || 0)),
       min_order_amount: Math.max(0, Number(settings.min_order_amount || 0)),
-      free_delivery_threshold: Math.max(0, Number(settings.free_delivery_threshold || 0)),
-      free_delivery_applied: freeDeliveryApplied,
       max_delivery_distance_km: settings.max_delivery_distance_km,
       pricing_mode: settings.delivery_pricing_mode,
       matched_slab_label: feeResult.matched_slab_label,
@@ -2150,7 +2136,6 @@ app.get('/api/orders', requireAuth, async (req: AuthenticatedRequest, res: Respo
       return {
         ...o,
         delivery_otp: isCustomerOwner ? o.delivery_otp : undefined,
-        pickup_code: undefined,
         items: itemsMap.get(o.id) || []
       };
     });
@@ -2187,7 +2172,6 @@ app.get('/api/orders/:id', requireAuth, async (req: AuthenticatedRequest, res: R
     res.json({
       ...order,
       delivery_otp: isCustomerOwner ? order.delivery_otp : undefined,
-      pickup_code: undefined,
       items
     });
   } catch (err: any) {
@@ -2531,8 +2515,7 @@ app.get('/api/admin/stats', requireAuth, requireRole(['admin']), async (req: Aut
 
     const recentOrders = orders.slice(0, 8).map(o => ({
       ...o,
-      delivery_otp: undefined,
-      pickup_code: undefined
+      delivery_otp: undefined
     }));
 
     const pendingOrdersCount = placedCount + confirmedCount + packedCount;
@@ -2742,7 +2725,6 @@ app.get('/api/rider/assigned-orders', requireAuth, requireRole(['rider']), async
       orders.map(o => ({
         ...o,
         delivery_otp: undefined,
-        pickup_code: undefined,
         items: itemsMap.get(o.id) || []
       }))
     );
@@ -3184,7 +3166,6 @@ app.get('/api/admin/customers/:id/orders', requireAuth, requireRole(['admin']), 
         customer_phone: maskPhone(o.customer_phone),
         delivery_address: maskAddress(o.delivery_address),
         delivery_otp: undefined,
-        pickup_code: undefined,
         items: itemsMap.get(o.id) || []
       })),
       complaints: allComplaints

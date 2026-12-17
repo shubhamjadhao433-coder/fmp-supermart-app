@@ -1,42 +1,33 @@
-# FMP Supermart Security Specification
+# S Kirana Security Specification
 
 ## 1. Architecture & Trust Boundaries
-- **Marketplace Model**: Hyperlocal Multi-Store Grocery & Kirana Marketplace (Store-Managed Delivery & Store Pickup). Central warehouse operations, third-party platform riders, handling charges, tips, and monetization/ad modules are permanently retired.
-- **Database Access Model**: All reads, writes, and atomic Firestore transactions flow exclusively through the Express API (`server.ts` -> `src/server/firestoreDb.ts`). Direct client SDK access is blocked by zero-trust `firestore.rules`.
-- **Note on Firebase SDK Credential Model**: `src/server/firestoreDb.ts` currently connects via the Firebase Client SDK. Prior to deploying the zero-trust `firestore.rules` to production Firebase, `firestoreDb.ts` must be migrated to `firebase-admin/firestore` (or server service-account credentials).
+- **Business Model**: Single Dark-Store Grocery & Kirana Delivery Application (`Customer`, `Admin`, and `Delivery Boy / Rider` only). Multi-store marketplace, `store_owner`, and `staff` roles are prohibited.
+- **Database Access Model**: Application reads, writes, and atomic Firestore transactions flow through the Express API (`server.ts` -> `src/server/firestoreDb.ts`). Direct browser writes are blocked in `firestore.rules`.
+- **Firebase Admin SDK Status**: `src/server/firestoreDb.ts` currently uses the Firebase Web Client SDK (`firebase/firestore`) and custom `HS256` JWTs (`src/server/auth.ts`). Before deploying strict `allow read, write: if false` rules publicly, migrate `firestoreDb.ts` to `firebase-admin/firestore` using provisioned service-account credentials on a user-owned GCP project.
 
 ## 2. Role & Access Control Matrix
 
-| Resource / Action | Public (Unauth) | Customer | Store Owner | Super Admin |
+| Resource / Action | Public (Unauth) | Customer | Delivery Boy (Rider) | Admin |
 |---|---|---|---|---|
-| Nearby approved active stores (`GET /api/stores/nearby`) | Allow | Allow | Allow | Allow |
-| Store catalog products (`GET /api/stores/:id/products`, `GET /api/products`) | Approved & active stores only | Approved & active stores only | Approved & active stores only | All stores |
-| Register Customer (`POST /api/auth/register`) | Allow (`role` forced to `customer`) | — | — | — |
-| Register Store (`POST /api/stores/register`) | Allow (`approval_status` forced to `pending`) | — | — | — |
-| Manage Own Profile (`PUT /api/auth/profile`) | Deny (`401`) | Own profile only (no `role`/`is_active`/`store_id`) | Own profile only | Own profile only |
+| Catalog & Categories (`GET /api/products`, `GET /api/categories`) | Active only (no cost fields) | Active only (no cost fields) | Active only (no cost fields) | All via `/api/admin/products` |
+| Delivery Fee Quote (`POST /api/delivery/calculate-fee`) | Allow (distance & Admin rules) | Allow | Allow | Allow |
+| Register Customer (`POST /api/auth/register`) | Allow (`role` forced to `customer`; `admin`/`store_owner` -> `403`) | — | — | — |
+| Manage Own Profile (`PUT /api/auth/profile`) | Deny (`401`) | Own profile only | Own profile only | Own profile only |
 | Saved Addresses (`/api/addresses`) | Deny (`401`) | Own addresses only | Own addresses only | Own addresses only |
-| Place Order (`POST /api/orders`) | Deny (`401`) | Active approved open store only (`store_id > 0`) | Denied/Own | Allowed |
-| View Orders (`GET /api/orders`, `GET /api/orders/:id`) | Deny (`401`) | Own orders only (`pickup_code` visible only here) | Store-scoped routes only | All orders (PII masked) |
-| Cancel Order (`POST /api/orders/:id/cancel`) | Deny (`401`) | Own pre-dispatch orders only | Own store orders only | Any non-terminal order |
-| Store Dashboard & Catalog (`/api/store-owner/*`) | Deny (`401`) | Deny (`403`) | Own `store_id` only (`approval_status === 'approved'` & `is_active` for mutations) | Deny (`403`) |
-| Complete Store Pickup Order (`PUT /api/store-owner/orders/:id/status`) | Deny (`401`) | Deny (`403`) | Requires matching 6-digit `pickup_code` (max 5 failed attempts) | Deny (`403`) |
-| File Complaint (`POST /api/complaints`) | Deny (`401`) | Must reference valid entities; `order_id` must belong to reporter | Valid entities; `order_id` must belong to reporter store | Allow |
-| Admin Governance (`/api/admin/*`) | Deny (`401`) | Deny (`403`) | Deny (`403`) | Allow (PII masked; monetization locked `false`) |
-| Retired Warehouse & Rider APIs (`/api/rider/*`, `/api/suppliers`, `/api/purchase-orders*`, `/api/admin/riders*`, `/api/admin/cod-*`, `/api/admin/delivery-slots*`, `/api/orders/:id/assign-rider`, `/api/orders/:id/dispatch`, `/api/orders/:id/delivery-fee`, `/api/delivery/calculate-fee`, `POST/PUT/DELETE /api/products*`) | `410 Gone` | `410 Gone` | `410 Gone` | `410 Gone` |
+| Place COD Order (`POST /api/orders`) | Deny (`401`) | Allow | Allow (own customer orders) | Allow |
+| View Orders (`GET /api/orders`, `GET /api/orders/:id`) | Deny (`401`) | Own orders only (`delivery_otp` visible here) | Assigned orders via `/api/rider/*` (OTP hidden) | All orders (OTP hidden) |
+| Cancel Order (`POST /api/orders/:id/cancel`) | Deny (`401`) | Own pre-dispatch orders only | Deny (`403`) | Any non-terminal order |
+| Rider Delivery Operations (`/api/rider/*`) | Deny (`401`) | Deny (`403`) | Assigned orders only (4-digit OTP, max 5 attempts) | Deny (`403`) |
+| Admin Store Governance (`/api/admin/*`, `/api/suppliers`, `/api/purchase-orders*`, `POST/PUT/DELETE /api/products*`) | Deny (`401`) | Deny (`403`) | Deny (`403`) | Allow (support reset protects `admin` accounts -> `403`) |
 
 ## 3. Sensitive Fields & PII Protection
-- `users.password_hash`: Never serialized in any API response.
-- `orders.pickup_code`: Returned ONLY to the owning customer (`GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders`). Stripped from `GET /api/store-owner/orders` and `GET /api/admin/*`. Store owners verify pickup codes via `PUT /api/store-owner/orders/:id/status`.
-- `orders.delivery_otp`: Retired for new orders (`null`); stripped from store owner & admin payloads.
-- Customer `phone` and `delivery_address`: Masked in `/api/admin/customers*`, `/api/admin/stores/:id`, `/api/orders` (for admin), and hidden/masked on `/api/store-owner/orders` once an order reaches `delivered` or `cancelled`.
-- Wholesale cost/supplier fields (`purchase_cost`, `gross_margin`, `margin_percent`, `supplier_*`): Stripped from all customer/public and store-owner catalog payloads.
+- `users.password_hash`: Stripped from all API responses.
+- `orders.delivery_otp`: 4-digit CSPRNG code returned **only** to the owning customer (`GET /api/orders`, `GET /api/orders/:id`, `POST /api/orders`), and stripped from all Admin and Rider responses.
+- Wholesale cost & supplier fields (`purchase_cost`, `gross_margin`, `margin_percent`, `supplier_id`, `supplier_name`): Stripped from all public and customer responses.
 
 ## 4. Server-Derived Fields & Business Invariants
-- `JWT_SECRET`: Required (>= 32 chars) in production; ephemeral secure CSPRNG fallback used only in non-production environments.
-- Session Invalidation: Admin password resets stamp `password_changed_at`; any JWT issued (`iat`) prior to `password_changed_at` is rejected with `401`.
-- Cart & Order Pricing: `subtotal`, `regular_subtotal`, `total_savings`, `delivery_fee`, `handling_fee = 0`, `tip_amount = 0`, and `total_amount` are calculated strictly server-side inside the Firestore transaction from active store & product documents.
-- Fulfillment & Payment Rules:
-  - `fulfillment_type === 'pickup'` -> `payment_mode = 'Pay at Store'`, `delivery_fee = 0`, 6-digit CSPRNG `pickup_code`.
-  - `fulfillment_type === 'delivery'` -> `payment_mode = 'COD'`, store-configured `delivery_fee`, backend OSRM/Haversine distance <= `store.delivery_radius_km`.
-- Monetization Lock: `monetization_enabled`, `subscriptions_enabled`, `featured_stores_enabled`, `store_ads_enabled`, `admob_enabled`, and `adsense_enabled` are strictly forced/enforced to `false`.
-- Cookie & CORS Hardening: Production CORS enforces `ALLOWED_ORIGINS`; cookies are `httpOnly`, environment-aware `secure` + `sameSite`; cookie-authenticated mutating requests without Bearer auth verify `Origin`/`Referer`.
+- `JWT_SECRET`: Required (`>= 32` chars) in production; ephemeral CSPRNG secret in non-production only.
+- Session Revocation: `token_version` (`tv` claim) incremented on `POST /api/auth/logout` and password reset; tokens issued prior to `password_changed_at` or with stale `tv` fail `requireAuth` (`401`).
+- Cart & Order Pricing: `subtotal`, `regular_subtotal`, `total_savings`, `delivery_fee`, `handling_fee`, and `total_amount` are calculated strictly server-side inside the Firestore transaction from active product & Admin delivery setting documents.
+- **No Automatic Free Delivery**: `free_delivery_threshold` is removed; delivery fees depend exclusively on Admin-configured distance `slabs` or `per_km` settings and store delivery radius (`max_delivery_distance_km`).
+- Cookie & CORS Hardening: Production CORS enforces `ALLOWED_ORIGINS` (or exact dynamic `Host` / `X-Forwarded-Host` match); cookies use `httpOnly`, proxy-aware `secure`, `sameSite`, and `Partitioned`.

@@ -118,8 +118,7 @@ export interface UserDoc {
   phone: string;
   name: string;
   email: string | null;
-  role: 'customer' | 'admin' | 'rider' | 'store_owner';
-  store_id?: number | null;
+  role: 'customer' | 'admin' | 'rider';
   password_hash: string;
   address: string | null;
   landmark: string | null;
@@ -775,90 +774,6 @@ export const productsRepo = {
     });
   },
 
-  async storeAdjustStock(
-    id: number,
-    newStock: number,
-    storeId: number,
-    isActiveOverride?: boolean
-  ): Promise<ProductDoc> {
-    if (!Number.isFinite(newStock) || newStock < 0) {
-      throw new Error('Stock quantity cannot be negative.');
-    }
-    const cleanStock = Math.round(newStock * 100) / 100;
-    const logId = await getNextId('inventory');
-    const prodRef = doc(firestoreDb, 'products', String(id));
-    return await runTransaction(firestoreDb, async (tx) => {
-      const snap = await tx.get(prodRef);
-      if (!snap.exists()) throw new Error('Product not found.');
-      const prod = snap.data() as ProductDoc;
-      if (prod.is_deleted) throw new Error('Product not found.');
-      if (prod.store_id !== storeId) {
-        throw new Error('Forbidden: You can only adjust inventory for your own store products.');
-      }
-
-      const diff = Math.round((cleanStock - prod.stock) * 100) / 100;
-      let nextActive: boolean;
-      if (cleanStock <= 0) {
-        nextActive = false;
-      } else if (typeof isActiveOverride === 'boolean') {
-        nextActive = isActiveOverride;
-      } else if (prod.stock <= 0) {
-        nextActive = true;
-      } else {
-        nextActive = prod.is_active !== false;
-      }
-
-      const updated: ProductDoc = {
-        ...prod,
-        stock: cleanStock,
-        is_active: nextActive,
-        updated_at: new Date().toISOString()
-      };
-      tx.set(prodRef, updated, { merge: true });
-
-      const logRef = doc(firestoreDb, 'inventory', String(logId));
-      tx.set(logRef, {
-        id: logId,
-        product_id: id,
-        change_type: 'store_stock_adjust',
-        quantity_change: diff,
-        stock_after: cleanStock,
-        reference_id: `STORE-${storeId}`,
-        notes: cleanStock <= 0 ? 'Stock reached 0; product automatically marked unavailable' : 'Store owner stock update',
-        created_at: new Date().toISOString()
-      });
-
-      return updated;
-    });
-  },
-
-  async listInventoryLogsForStore(storeId: number, limitCount: number = 60): Promise<any[]> {
-    const storeProducts = await this.list({ store_id: storeId, includeInactive: true, includeWholesale: false });
-    const prodMap = new Map<number, any>(storeProducts.map(p => [Number(p.id), p]));
-    if (prodMap.size === 0) return [];
-
-    const prodIds = Array.from(prodMap.keys());
-    const logs: any[] = [];
-    for (let i = 0; i < prodIds.length; i += 30) {
-      const chunk = prodIds.slice(i, i + 30);
-      const q = query(collection(firestoreDb, 'inventory'), where('product_id', 'in', chunk));
-      const snap = await getDocs(q);
-      for (const d of snap.docs) {
-        logs.push(d.data());
-      }
-    }
-
-    return logs
-      .map((log: any, idx: number) => ({
-        ...log,
-        id: log.id ?? `inv-${log.product_id}-${idx}`,
-        product_name: prodMap.get(Number(log.product_id))?.name || `Product #${log.product_id}`,
-        unit: prodMap.get(Number(log.product_id))?.unit || ''
-      }))
-      .sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())
-      .slice(0, limitCount);
-  },
-
   async listInventoryLogs(limitCount: number = 60): Promise<any[]> {
     const allProducts = await this.list({ includeInactive: true, includeWholesale: true });
     const prodMap = new Map<number, any>(allProducts.map(p => [Number(p.id), p]));
@@ -920,14 +835,12 @@ export interface OrderDoc {
   rider_name?: string | null;
   rider_phone?: string | null;
   delivery_otp?: string | null;
-  pickup_code?: string | null;
-  pickup_attempts?: number;
   otp_expires_at?: string | null;
   otp_attempts?: number;
   status_history?: Array<{ status: string; at: string; actor_role?: string; note?: string }>;
   failure_reason?: string | null;
   rejection_reason?: string | null;
-  cancelled_by_role?: 'customer' | 'store_owner' | 'admin' | string | null;
+  cancelled_by_role?: 'customer' | 'admin' | string | null;
   cancelled_at?: string | null;
   idempotency_key?: string | null;
   cod_collected: boolean;
@@ -960,11 +873,8 @@ export const ordersRepo = {
       customerId: number;
       customerName: string;
       customerPhone: string;
-      storeId?: number | null;
-      fulfillmentType?: 'delivery' | 'pickup';
-      paymentMode?: 'COD' | 'Pay at Store';
+      paymentMode?: 'COD';
       idempotencyKey?: string | null;
-      pickupCode?: string | null;
       address: string;
       landmark: string;
       pincode: string;
@@ -1116,7 +1026,7 @@ export const ordersRepo = {
         );
       }
 
-      const feeCalc = calculateTieredDeliveryFee(distanceKm, deliverySettings, subtotal);
+      const feeCalc = calculateTieredDeliveryFee(distanceKm, deliverySettings);
       const deliveryFee = feeCalc.delivery_fee;
       const handlingFee = Math.max(0, Number(deliverySettings.handling_fee || 0));
       const tipAmount = Math.max(0, Math.min(500, Math.round(Number(orderPayload.tipAmount || 0))));
@@ -1918,7 +1828,6 @@ export interface DeliverySettingsDoc {
   default_delivery_fee: number;
   handling_fee: number;
   min_order_amount: number;
-  free_delivery_threshold: number;
   max_delivery_distance_km: number;
   delivery_pricing_mode: 'slabs' | 'per_km';
   per_km_rate: number;
@@ -1941,7 +1850,6 @@ export const DEFAULT_DELIVERY_SETTINGS: DeliverySettingsDoc = {
   default_delivery_fee: 25,
   handling_fee: 5,
   min_order_amount: 0,
-  free_delivery_threshold: 499,
   max_delivery_distance_km: 15,
   delivery_pricing_mode: 'slabs',
   per_km_rate: 8,
@@ -1956,20 +1864,9 @@ export const DEFAULT_DELIVERY_SETTINGS: DeliverySettingsDoc = {
 
 export function calculateTieredDeliveryFee(
   distanceKm: number,
-  settings: DeliverySettingsDoc,
-  subtotal?: number
+  settings: DeliverySettingsDoc
 ): { delivery_fee: number; matched_slab_label: string } {
   const cleanDist = Math.max(0, Number(distanceKm) || 0);
-  if (
-    typeof subtotal === 'number' &&
-    settings.free_delivery_threshold > 0 &&
-    subtotal >= settings.free_delivery_threshold
-  ) {
-    return {
-      delivery_fee: 0,
-      matched_slab_label: `Free Delivery (Orders ₹${settings.free_delivery_threshold}+)`
-    };
-  }
 
   if (settings.delivery_pricing_mode === 'per_km') {
     const base = Math.max(0, Number(settings.base_delivery_fee || 0));
@@ -1996,8 +1893,9 @@ export function calculateTieredDeliveryFee(
     };
   }
 
+  const fallbackFee = Number(settings.default_delivery_fee);
   return {
-    delivery_fee: Math.max(0, Number(settings.default_delivery_fee) || 25),
+    delivery_fee: Number.isFinite(fallbackFee) ? Math.max(0, fallbackFee) : 25,
     matched_slab_label: 'Standard Delivery'
   };
 }
@@ -2017,7 +1915,6 @@ export const settingsRepo = {
       default_delivery_fee: Math.max(0, Number(merged.default_delivery_fee) || 0),
       handling_fee: Math.max(0, Number(merged.handling_fee) || 0),
       min_order_amount: Math.max(0, Number(merged.min_order_amount) || 0),
-      free_delivery_threshold: Math.max(0, Number(merged.free_delivery_threshold) || 0),
       max_delivery_distance_km: Math.max(1, Number(merged.max_delivery_distance_km) || 15),
       delivery_pricing_mode: merged.delivery_pricing_mode === 'per_km' ? 'per_km' : 'slabs',
       per_km_rate: Math.max(0, Number(merged.per_km_rate) || 0),
@@ -2052,7 +1949,7 @@ export const settingsRepo = {
       ...data,
       updated_at: new Date().toISOString()
     });
-    await setDoc(ref, updated, { merge: true });
+    await setDoc(ref, updated);
     return updated;
   },
 

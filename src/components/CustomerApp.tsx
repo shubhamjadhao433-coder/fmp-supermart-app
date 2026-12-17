@@ -469,9 +469,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
   const minOrderAmount = Number(
     deliveryQuote?.min_order_amount ?? deliverySettings?.min_order_amount ?? 0
   );
-  const freeDeliveryThreshold = Number(
-    deliveryQuote?.free_delivery_threshold ?? deliverySettings?.free_delivery_threshold ?? 0
-  );
   const belowMinOrder = minOrderAmount > 0 && cartSubtotal < minOrderAmount;
 
   const deliveryCharge =
@@ -756,7 +753,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
 
     const timer = setTimeout(async () => {
       try {
-        const quote = await api.calculateDeliveryFee(customerLat, customerLng, cartSubtotal);
+        const quote = await api.calculateDeliveryFee(customerLat, customerLng);
         if (!cancelled) {
           setDeliveryQuote(quote);
           setQuoteError(null);
@@ -777,7 +774,7 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [cart.length, cartSubtotal, isCartOpen, customerLat, customerLng, hasUserMovedPin]);
+  }, [cart.length, isCartOpen, customerLat, customerLng, hasUserMovedPin]);
 
   // Authoritative Backend Cart Pricing Calculation (Quantity Slabs + Stock Validation)
   const cartSignature = cart.map(i => `${i.product.id}:${i.quantity}`).join('|');
@@ -1508,9 +1505,16 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold">
                 <span className="bg-emerald-950/30 border border-white/20 px-2.5 py-1 rounded-xl">
-                  {Number(deliverySettings?.free_delivery_threshold || 0) > 0
-                    ? `Free delivery on ₹${deliverySettings?.free_delivery_threshold}+`
-                    : 'Fast Local Delivery'}
+                  {deliverySettings?.delivery_pricing_mode === 'per_km'
+                    ? `Delivery ₹${deliverySettings.base_delivery_fee} + ₹${deliverySettings.per_km_rate}/km`
+                    : Array.isArray(deliverySettings?.delivery_slabs) && deliverySettings.delivery_slabs.length > 0
+                    ? (() => {
+                        const fees = deliverySettings.delivery_slabs.map(s => Number(s.fee) || 0);
+                        const minF = Math.min(...fees);
+                        const maxF = Math.max(...fees);
+                        return minF === maxF ? `Delivery ₹${minF}` : `Delivery ₹${minF} - ₹${maxF}`;
+                      })()
+                    : `Delivery ₹${Number(deliverySettings?.default_delivery_fee ?? 0)}`}
                 </span>
                 {Number(deliverySettings?.min_order_amount || 0) > 0 && (
                   <span className="bg-emerald-950/30 border border-white/20 px-2.5 py-1 rounded-xl">
@@ -2021,8 +2025,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                   {deliveryQuote
                     ? !deliveryQuote.deliverable
                       ? `Out of delivery range (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`})`
-                      : deliveryQuote.delivery_fee === 0
-                      ? `Free Delivery (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`}) • Cash on Delivery`
                       : `Delivery: ₹${deliveryQuote.delivery_fee} (${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`}) • Cash on Delivery`
                     : 'S Kirana Delivery • Cash on Delivery'}
                 </div>
@@ -2768,29 +2770,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                 </div>
               ) : (
                 <>
-                  {freeDeliveryThreshold > 0 && (
-                    <div className="mx-4 mt-3 bg-emerald-50 border border-emerald-200 rounded-2xl p-3 text-xs space-y-1.5">
-                      {cartSubtotal >= freeDeliveryThreshold ? (
-                        <div className="font-extrabold text-emerald-800 flex items-center gap-1.5">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                          <span>Free Delivery unlocked on orders ₹{freeDeliveryThreshold}+!</span>
-                        </div>
-                      ) : (
-                        <>
-                          <div className="font-bold text-emerald-900">
-                            Add ₹{Math.round((freeDeliveryThreshold - cartSubtotal) * 100) / 100} more for Free Delivery!
-                          </div>
-                          <div className="w-full h-1.5 bg-emerald-200 rounded-full overflow-hidden">
-                            <div
-                              className="h-full bg-emerald-600 rounded-full transition-all"
-                              style={{ width: `${Math.min(100, Math.round((cartSubtotal / freeDeliveryThreshold) * 100))}%` }}
-                            />
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )}
-
                   {priceChangedItems.length > 0 && (
                     <div className="mx-4 mt-3 bg-amber-50 border border-amber-200 rounded-2xl p-3 text-xs space-y-1">
                       <div className="font-extrabold text-amber-900 flex items-center gap-1.5">
@@ -3069,8 +3048,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                                 ? `${formatDistanceShort(deliveryQuote.distance_km) || `${deliveryQuote.distance_km} km`} from S Kirana • ${
                                     !deliveryQuote.deliverable
                                       ? 'Outside Zone'
-                                      : deliveryQuote.delivery_fee === 0
-                                      ? 'FREE Delivery'
                                       : `₹${deliveryQuote.delivery_fee} Delivery`
                                   }`
                                 : `${customerLat.toFixed(4)}, ${customerLng.toFixed(4)}`}
@@ -3405,8 +3382,6 @@ export const CustomerApp: React.FC<CustomerAppProps> = ({
                             <span className="text-gray-400 font-medium">Calculating...</span>
                           ) : deliveryQuote && !deliveryQuote.deliverable ? (
                             <span className="text-red-600 font-bold">Unavailable</span>
-                          ) : deliveryCharge === 0 ? (
-                            <span className="text-emerald-700 font-bold">FREE</span>
                           ) : (
                             <span className="text-gray-900 font-semibold">₹{deliveryCharge}</span>
                           )}
